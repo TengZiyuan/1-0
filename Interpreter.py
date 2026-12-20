@@ -22,20 +22,31 @@ Peripheral 1 (keymouse) packed format (32-bit, read-only):
     bit   8     (1 bit):   key state: 1 = pressed, 0 = released
     bits  7-0   (8 bits):  ASCII code of the key (0 if none)
 
-Mouse bits reflect the *current* state. Keyboard bits are *event-based* and
-stay sticky until the next keyboard event - compare with the previous read
-to detect a fresh press/release.
-
 GUI stdin modes:
     --input-feed once     snapshot the input box on first read
     --input-feed instant  (default) interactive: read() blocks (pauses the
                           interpreter) until you type a line and press Enter
+
+GUI editor:
+    Inline source editor with bracket matching ({} [] ()) and breakpoints.
+    Click the line-number gutter to toggle a breakpoint (red dot).
+    Run / Turbo pause at breakpoints; Step ignores them.
+    Save is silent (no "overwrite?" / "where?" dialogs) - falls back to
+    <cwd>/untitled.txt when no path is set.  Use Save As to pick a path.
+    Open / Save / Save As (Ctrl+S) / From clipboard are supported.
+
+Below the screen:
+    - Binary converter (dec <-> bin)
+    - 8-bit colour preview: 16x16 grid of all 256 RRRGGGBB colours,
+      sorted by HSV (H primary, V secondary, S tertiary).
 """
 
+import os
 import sys
 import time
 import argparse
 import io
+import colorsys
 
 # --- Windows high-DPI awareness -------------------------------------------
 if sys.platform == "win32":
@@ -55,10 +66,46 @@ MASK64 = (1 << 64) - 1
 
 try:
     import tkinter as tk
+    import tkinter.font as tkfont
     from tkinter import ttk, filedialog, messagebox
     _HAS_TK = True
 except ImportError:
     _HAS_TK = False
+
+
+# ----------------------------------------------------------------------
+# small helpers
+# ----------------------------------------------------------------------
+def _fmt_bin(n, bits=8):
+    """Format n as binary, grouped 4 bits per group with '_' separators."""
+    if n < 0:
+        n &= (1 << bits) - 1
+    s = format(n, "0%db" % bits)
+    return "_".join(s[i:i+4] for i in range(0, len(s), 4))
+
+
+def _rgb_from_v(v):
+    """Decode RRRGGGBB byte into (r, g, b) in 0..1 floats."""
+    r = ((v >> 5) & 0x7) / 7.0
+    g = ((v >> 2) & 0x7) / 7.0
+    b = (v & 0x3) / 3.0
+    return r, g, b
+
+
+def _build_hsv_order():
+    """Return a list of 256 RRRGGGBB color indices sorted by HSV.
+
+    Sort key: (hue, value, saturation) - hue primary, then brightness,
+    then saturation within the same hue.  Hue == 0 (pure red / grey) is
+    the first entry; hue approaching 360 (magenta-red) is the last.
+    """
+    items = []
+    for v in range(256):
+        r, g, b = _rgb_from_v(v)
+        h, s, val = colorsys.rgb_to_hsv(r, g, b)
+        items.append((h, val, s, v))
+    items.sort(key=lambda x: (x[0], x[1], x[2]))
+    return [x[3] for x in items]
 
 
 # ----------------------------------------------------------------------
@@ -86,18 +133,27 @@ class ParseError(Exception):
 
 
 class Parser:
-    def __init__(self, src):
+    def __init__(self, src, positions=None):
         self.s = src
         self.i = 0
         self.n = len(src)
+        self.positions = positions
+        self.line_map  = []
 
     def peek(self):
         return self.s[self.i] if self.i < self.n else ""
 
     def parse(self):
-        out = []
+        out   = []
+        lines = []
         while self.i < self.n:
+            start = self.i
             out.append(self.node())
+            if self.positions is not None and start < len(self.positions):
+                lines.append(self.positions[start])
+            else:
+                lines.append(0)
+        self.line_map = lines
         return out
 
     def node(self):
@@ -151,18 +207,23 @@ class Parser:
 
 
 def _filter_source(raw):
-    """Keep only language chars. Raise ParseError on non-binary digits 2-9."""
-    out = []
+    """Return (filtered_src, positions). Raises ParseError on digits 2-9."""
+    out       = []
+    positions = []
+    line      = 1
     for i, ch in enumerate(raw):
+        if ch == "\n":
+            line += 1
+            continue
         if ch in "{}[]()1,0":
             out.append(ch)
+            positions.append(line)
         elif ch in "23456789":
-            line = raw.count("\n", 0, i) + 1
-            col  = i - raw.rfind("\n", 0, i)
+            col = i - raw.rfind("\n", 0, i)
             raise ParseError(
                 "non-binary digit %r at line %d col %d "
                 "(this language only has 0 and 1)" % (ch, line, col))
-    return "".join(out)
+    return "".join(out), positions
 
 
 # ----------------------------------------------------------------------
@@ -219,7 +280,7 @@ def _node_str(nd):
 DEFAULT_SCREEN_W = 80
 DEFAULT_SCREEN_H = 45
 
-KM_PIXEL_MASK   = 0xFFFFF     # 20 bits
+KM_PIXEL_MASK   = 0xFFFFF
 KM_MOUSE_PRESS  = 1 << 11
 KM_MOUSE_RIGHT  = 1 << 10
 KM_KEY_EVENT    = 1 << 9
@@ -255,7 +316,6 @@ class Interp:
         self.inp        = stdin  or sys.stdin
         self.out        = stdout or sys.stdout
 
-        # keymouse state (peripheral 1)
         self._keymouse_getter = keymouse_getter
         self.keymouse         = 0
         self._py_key_event    = 0
@@ -409,13 +469,10 @@ class Interp:
         if self._logical is not None:
             x = self.pix % self.screen_w
             y = self.pix // self.screen_w
-            r3 = (self.rgb >> 5) & 0x7
-            g3 = (self.rgb >> 2) & 0x7
-            b2 = self.rgb & 0x3
-            color = (r3 * 255 // 7, g3 * 255 // 7, b2 * 255 // 3)
+            r, g, b = _rgb_from_v(self.rgb & 0xFF)
+            color = (int(r * 255), int(g * 255), int(b * 255))
             self._logical.set_at((x, y), color)
 
-    # ---- pygame input polling -------------------------------------------
     @staticmethod
     def _ev_ascii(ev):
         u = getattr(ev, "unicode", "")
@@ -435,7 +492,6 @@ class Interp:
         if pg is None:
             return
 
-        # keyboard events (event-based, sticky until the next event)
         for ev in pg.event.get():
             if ev.type == pg.QUIT:
                 self.quit = True
@@ -449,14 +505,11 @@ class Interp:
             elif ev.type == pg.KEYUP:
                 self._py_key_event = 1
                 self._py_key_down  = 0
-                # keep the ASCII from the matching KEYDOWN; only overwrite
-                # if we never saw a KEYDOWN for this key
                 if not self._py_key_ascii:
                     a = self._ev_ascii(ev)
                     if a:
                         self._py_key_ascii = a
 
-        # mouse state (current)
         mouse_pressed = 0
         mouse_button  = 0
         try:
@@ -470,7 +523,6 @@ class Interp:
         except Exception:
             pass
 
-        # mouse position -> pixel index
         try:
             mx, my = pg.mouse.get_pos()
         except Exception:
@@ -491,7 +543,6 @@ class Interp:
             (self._py_key_ascii & KM_KEY_ASCII)
         ) & 0xFFFFFFFF
 
-    # ---- evaluation -----------------------------------------------------
     def ev(self, nd):
         if isinstance(nd, NumLit):
             return nd.v
@@ -655,20 +706,10 @@ class Interp:
 # GUI helpers
 # ----------------------------------------------------------------------
 class _NeedInput(Exception):
-    """Raised by _LiveStdin in instant mode when nothing has been provided."""
     pass
 
 
 class _LiveStdin:
-    """GUI stdin adapter.
-
-    feed == 'once'    : snapshot the input box on first read, then consume
-                        the snapshot. The box is never touched afterwards.
-    feed == 'instant' : read() only consumes a "pending line" that the user
-                        has committed with Enter. If nothing is pending,
-                        _NeedInput is raised so the GUI can pause the
-                        interpreter and show a "waiting for input" hint.
-    """
     def __init__(self, get_text, set_text=None, get_feed=None):
         self._get_text = get_text
         self._set_text = set_text
@@ -733,7 +774,7 @@ class _LiveStdin:
 
 
 # ----------------------------------------------------------------------
-# GUI: single-step debugger
+# GUI: single-step debugger with inline editor + breakpoints
 # ----------------------------------------------------------------------
 if _HAS_TK:
     class DebuggerApp:
@@ -748,14 +789,22 @@ if _HAS_TK:
             self._mode      = "run"
             self._waiting_input = False
             self._stdin_buf = None
+            self._dirty     = False
+            self.line_map   = []
+            self.breakpoints = set()
+            self._bp_skip_pc     = None
+            self._bp_line_active = None
+            self.current_path = kwargs.get('source_path', None)
 
-            # keymouse state (peripheral 1)
             self._km_pixel          = 0
             self._km_mouse_pressed  = False
-            self._km_mouse_button   = 0       # 0 = left, 1 = right
+            self._km_mouse_button   = 0
             self._km_key_event      = 0
             self._km_key_down       = 0
             self._km_key_ascii      = 0
+
+            self._last_palette_color = -1
+            self._color_cell         = 8
 
             self.params = {
                 'in_mode':    kwargs.get('in_mode',    'int'),
@@ -767,7 +816,7 @@ if _HAS_TK:
                 'fps':        kwargs.get('fps',        60),
                 'screen_w':   kwargs.get('screen_w',   DEFAULT_SCREEN_W),
                 'screen_h':   kwargs.get('screen_h',   DEFAULT_SCREEN_H),
-                'zoom':       kwargs.get('zoom',       12),
+                'zoom':       kwargs.get('zoom',       10),
             }
             self._screen_w = self.params['screen_w']
             self._screen_h = self.params['screen_h']
@@ -781,15 +830,335 @@ if _HAS_TK:
                 )
                 for v in range(256)
             ]
+
+            # HSV-sorted palette order (H primary, V secondary, S tertiary)
+            self._hsv_order    = _build_hsv_order()
+            self._hsv_index_of = {v: i for i, v in enumerate(self._hsv_order)}
+
             self.last_pixels = b""
             self._stdout_buf = io.StringIO()
             self._ui_est     = 0.008
 
             self._build_ui()
             self._setup_keymouse_bindings()
-            if self.src:
-                self._compile_source()
+            self._setup_bracket_matching()
+            self._setup_shortcuts()
+            self._refresh_km_info()
 
+            if self.src:
+                self._set_code_text(self.src)
+                if self.current_path:
+                    self.file_var.set(self.current_path)
+                self._compile_from_editor()
+            else:
+                self.root.after(120, self._redraw_gutter)
+
+        # ---------------- shortcuts -------------------------------------
+        def _setup_shortcuts(self):
+            self.code_text.bind("<Control-s>",
+                                lambda e: (self.save_file(), "break")[1])
+            self.code_text.bind("<Control-S>",
+                                lambda e: (self.save_file(), "break")[1])
+            self.root.bind("<F5>", lambda e: self.run())
+            self.root.bind("<F6>", lambda e: self.pause())
+            self.root.bind("<F10>", lambda e: self.step())
+
+        # ---------------- code editor helpers ----------------------------
+        def _get_code_text(self):
+            return self.code_text.get("1.0", "end-1c")
+
+        def _set_code_text(self, text):
+            self.code_text.delete("1.0", "end")
+            if text:
+                self.code_text.insert("1.0", text)
+            self.code_text.edit_modified(False)
+            self._dirty = False
+            self.root.after_idle(self._redraw_gutter)
+
+        def _on_code_modified(self, event=None):
+            if self.code_text.edit_modified():
+                self._dirty = True
+                self.code_text.edit_modified(False)
+                self.root.after_idle(self._redraw_gutter)
+
+        # ---------------- gutter + breakpoints ---------------------------
+        def _on_code_yscroll(self, first, last):
+            try:
+                self._code_yscroll.set(first, last)
+            except Exception:
+                pass
+            self._redraw_gutter()
+
+        def _on_gutter_click(self, event):
+            y = event.y
+            try:
+                total_lines = int(self.code_text.index("end-1c").split(".")[0])
+            except Exception:
+                return
+            try:
+                top_line = int(self.code_text.index("@0,0").split(".")[0])
+            except Exception:
+                top_line = 1
+            canvas_h = self.gutter.winfo_height() or 400
+            for line in range(top_line, total_lines + 1):
+                try:
+                    info = self.code_text.dlineinfo(f"{line}.0")
+                except Exception:
+                    break
+                if info is None:
+                    continue
+                if info[1] > canvas_h + 30:
+                    break
+                if info[1] <= y <= info[1] + info[3]:
+                    if line in self.breakpoints:
+                        self.breakpoints.discard(line)
+                    else:
+                        self.breakpoints.add(line)
+                    self._redraw_gutter()
+                    return
+
+        def _redraw_gutter(self):
+            if not hasattr(self, "gutter") or not hasattr(self, "code_text"):
+                return
+            try:
+                self.gutter.delete("all")
+                total_lines = int(self.code_text.index("end-1c").split(".")[0])
+            except Exception:
+                return
+            if total_lines <= 0:
+                return
+            try:
+                top_line = int(self.code_text.index("@0,0").split(".")[0])
+            except Exception:
+                top_line = 1
+            canvas_h = self.gutter.winfo_height() or 400
+            if total_lines == 1 and not self.code_text.get("1.0", "end-1c"):
+                self.gutter.create_text(40, 4, anchor="ne", text="1",
+                                        fill="#888", font=("Consolas", 9))
+                return
+            for line in range(top_line, total_lines + 1):
+                try:
+                    info = self.code_text.dlineinfo(f"{line}.0")
+                except Exception:
+                    break
+                if info is None:
+                    continue
+                y = info[1]
+                if y > canvas_h + 30:
+                    break
+                if y < -30:
+                    continue
+                self.gutter.create_text(40, y, anchor="ne", text=str(line),
+                                        fill="#888", font=("Consolas", 9))
+                if line in self.breakpoints:
+                    self.gutter.create_oval(4, y + 1, 16, y + 13,
+                                            fill="#e04040", outline="#a00000")
+
+        # ---------------- bracket matching -------------------------------
+        def _setup_bracket_matching(self):
+            self.code_text.tag_configure("bracket_match",
+                                         background="#ffff99")
+            self.code_text.tag_configure("bracket_unmatch",
+                                         background="#ff9999")
+            self.code_text.bind("<KeyRelease>", self._on_code_key, add="+")
+            self.code_text.bind("<ButtonRelease-1>",
+                                self._on_code_click, add="+")
+            self.code_text.bind("<FocusIn>",
+                                self._update_bracket_match, add="+")
+            self.code_text.bind("<Configure>",
+                                lambda e: self._redraw_gutter(), add="+")
+
+        def _on_code_key(self, event=None):
+            self._update_bracket_match()
+            return None
+
+        def _on_code_click(self, event=None):
+            self._update_bracket_match()
+            return None
+
+        def _update_bracket_match(self, event=None):
+            self.code_text.tag_remove("bracket_match", "1.0", "end")
+            self.code_text.tag_remove("bracket_unmatch", "1.0", "end")
+            try:
+                pos = self.code_text.index(tk.INSERT)
+            except Exception:
+                return
+            text = self.code_text.get("1.0", "end-1c")
+            if not text:
+                return
+
+            cur_char = ""
+            prev_char = ""
+            try:
+                cur_char = self.code_text.get(pos, f"{pos}+1c")
+            except Exception:
+                pass
+            try:
+                prev_char = self.code_text.get(f"{pos}-1c", pos)
+            except Exception:
+                pass
+
+            bracket = None
+            bpos = None
+            if cur_char in "{}[]()":
+                bracket = cur_char
+                bpos = pos
+            elif prev_char in "{}[]()":
+                bracket = prev_char
+                bpos = f"{pos}-1c"
+            if not bracket:
+                return
+
+            try:
+                offset = self.code_text.count("1.0", bpos, "chars")[0]
+            except Exception:
+                return
+
+            match_offset = self._find_matching_bracket(text, offset)
+            if match_offset is None:
+                self.code_text.tag_add("bracket_unmatch", bpos, f"{bpos}+1c")
+            else:
+                start_idx = f"1.0+{offset}c"
+                end_idx   = f"1.0+{match_offset}c"
+                self.code_text.tag_add("bracket_match",
+                                       start_idx, f"{start_idx}+1c")
+                self.code_text.tag_add("bracket_match",
+                                       end_idx, f"{end_idx}+1c")
+
+        @staticmethod
+        def _find_matching_bracket(text, offset):
+            if offset < 0 or offset >= len(text):
+                return None
+            ch = text[offset]
+            pairs = {'{': '}', '}': '{',
+                     '[': ']', ']': '[',
+                     '(': ')', ')': '('}
+            if ch not in pairs:
+                return None
+            target  = pairs[ch]
+            is_open = ch in "{(["
+            depth   = 0
+            if is_open:
+                for i in range(offset, len(text)):
+                    c = text[i]
+                    if c in "{([":
+                        depth += 1
+                    elif c in "})]":
+                        depth -= 1
+                        if depth == 0:
+                            return i if c == target else None
+            else:
+                for i in range(offset, -1, -1):
+                    c = text[i]
+                    if c in "})]":
+                        depth += 1
+                    elif c in "{([":
+                        depth -= 1
+                        if depth == 0:
+                            return i if c == target else None
+            return None
+
+        # ---------------- binary / 8-bit colour (HSV-sorted) -------------
+        def _build_binary_color(self, parent):
+            frame = ttk.LabelFrame(
+                parent, text="Binary / 8-bit colour  (grid sorted by HSV)")
+            frame.pack(fill="x", pady=(6, 0))
+
+            # converter row
+            row = ttk.Frame(frame)
+            row.pack(fill="x", padx=4, pady=(4, 2))
+            ttk.Label(row, text="Convert:").pack(side="left")
+            self.bin_var = tk.StringVar(value="")
+            self.bin_var.trace_add("write", self._on_bin_changed)
+            ttk.Entry(row, textvariable=self.bin_var,
+                      width=12).pack(side="left", padx=(2, 6))
+            self.bin_result_var = tk.StringVar(value="")
+            ttk.Label(row, textvariable=self.bin_result_var,
+                      foreground="#004080").pack(side="left")
+
+            # pixel index binary row
+            self.pix_bin_var = tk.StringVar(value="pix=0  0000_0000_0000")
+            ttk.Label(frame, textvariable=self.pix_bin_var,
+                      foreground="gray").pack(anchor="w", padx=4)
+
+            # 8-bit colour palette (HSV order)
+            cell = self._color_cell
+            self.color_canvas = tk.Canvas(frame,
+                                          width=16 * cell, height=16 * cell,
+                                          highlightthickness=0, bg="#222")
+            self.color_canvas.pack(padx=4, pady=(4, 4))
+            for i, v in enumerate(self._hsv_order):
+                col = i % 16
+                row_i = i // 16
+                x = col * cell
+                y = row_i * cell
+                self.color_canvas.create_rectangle(
+                    x, y, x + cell - 1, y + cell - 1,
+                    fill=self.rgb_table[v], outline="#333")
+            self.color_canvas.bind("<Button-1>", self._on_color_click)
+
+        def _on_bin_changed(self, *args):
+            s = self.bin_var.get().strip()
+            if not s:
+                self.bin_result_var.set("")
+                return
+            parts = []
+            try:
+                n = int(s, 10)
+                if n >= 0:
+                    parts.append("dec=%d bin=%s" % (n, bin(n)[2:]))
+            except ValueError:
+                pass
+            if s and all(c in "01" for c in s):
+                try:
+                    n = int(s, 2)
+                    parts.append("bin=%s dec=%d" % (s, n))
+                except ValueError:
+                    pass
+            if not parts:
+                parts.append("(invalid)")
+            self.bin_result_var.set("  |  ".join(parts))
+
+        def _on_color_click(self, event):
+            cell = self._color_cell
+            col = event.x // cell
+            row = event.y // cell
+            if 0 <= col < 16 and 0 <= row < 16:
+                pos = row * 16 + col
+                if 0 <= pos < len(self._hsv_order):
+                    v = self._hsv_order[pos]
+                    self.bin_var.set(str(v))
+
+        def _update_palette_highlight(self, color_idx):
+            if not hasattr(self, "color_canvas"):
+                return
+            c = self.color_canvas
+            c.delete("highlight")
+            if color_idx is None or not (0 <= color_idx < 256):
+                return
+            pos = self._hsv_index_of.get(color_idx)
+            if pos is None:
+                return
+            cell = self._color_cell
+            col = pos % 16
+            row = pos // 16
+            x = col * cell
+            y = row * cell
+            c.create_rectangle(x - 1, y - 1, x + cell, y + cell,
+                               outline="yellow", width=2, tags=("highlight",))
+
+        def _sync_palette(self):
+            if not hasattr(self, "color_canvas"):
+                return
+            pix = self._km_pixel & KM_PIXEL_MASK
+            color = None
+            if self.interp is not None and 0 <= pix < len(self.interp._pixels):
+                color = self.interp._pixels[pix]
+            if color != self._last_palette_color:
+                self._last_palette_color = color
+                self._update_palette_highlight(color)
+
+        # ---------------- UI layout --------------------------------------
         def _build_param_frame(self, parent):
             frame = ttk.LabelFrame(parent, text="Parameters (apply on Reset)")
             frame.pack(fill="x", padx=6, pady=4)
@@ -833,15 +1202,21 @@ if _HAS_TK:
                       foreground="gray").pack(side="left", padx=(12, 0))
 
         def _build_ui(self):
+            # ---------- file toolbar ----------
             top = ttk.Frame(self.root); top.pack(fill="x", padx=6, pady=4)
             ttk.Label(top, text="Program file:").pack(side="left")
-            self.file_var = tk.StringVar(value="<not loaded>")
+            self.file_var = tk.StringVar(value="<unsaved>")
             ttk.Label(top, textvariable=self.file_var).pack(side="left", padx=6)
             ttk.Button(top, text="Open...", takefocus=False,
                        command=self.open_file).pack(side="left")
+            ttk.Button(top, text="Save", takefocus=False,
+                       command=self.save_file).pack(side="left", padx=(4, 0))
+            ttk.Button(top, text="Save As...", takefocus=False,
+                       command=self.save_file_as).pack(side="left", padx=(4, 0))
             ttk.Button(top, text="From clipboard", takefocus=False,
-                       command=self.load_clipboard).pack(side="left", padx=4)
+                       command=self.load_clipboard).pack(side="left", padx=(4, 0))
 
+            # ---------- control bar ----------
             ctl = ttk.Frame(self.root); ctl.pack(fill="x", padx=6, pady=4)
             ttk.Button(ctl, text="\u25b6 Run", takefocus=False,
                        command=self.run).pack(side="left")
@@ -869,12 +1244,50 @@ if _HAS_TK:
             ttk.Label(ctl, text="PC:").pack(side="left", padx=(20, 2))
             self.pc_var = tk.StringVar(value="-")
             ttk.Label(ctl, textvariable=self.pc_var,
-                      width=14).pack(side="left")
+                      width=24).pack(side="left")
 
-            mid = ttk.Frame(self.root)
-            mid.pack(fill="both", expand=True, padx=6, pady=4)
-            left = ttk.Frame(mid)
-            left.pack(side="left", fill="both", expand=True)
+            # ---------- middle PanedWindow ----------
+            main_pane = ttk.PanedWindow(self.root, orient="horizontal")
+            main_pane.pack(fill="both", expand=True, padx=6, pady=4)
+
+            # --- Left: editor with gutter ---
+            editor_frame = ttk.Frame(main_pane)
+            main_pane.add(editor_frame, weight=1)
+
+            ttk.Label(editor_frame, text="Program Source").pack(anchor="w")
+            ed_body = ttk.Frame(editor_frame)
+            ed_body.pack(fill="both", expand=True)
+            ed_body.rowconfigure(0, weight=1)
+            ed_body.columnconfigure(1, weight=1)
+
+            self.gutter = tk.Canvas(ed_body, width=48, bg="#f3f3f3",
+                                    highlightthickness=0)
+            self.gutter.grid(row=0, column=0, sticky="ns")
+
+            self.code_text = tk.Text(ed_body, wrap="none", undo=True,
+                                     font=("Consolas", 10),
+                                     borderwidth=1)
+            self.code_text.grid(row=0, column=1, sticky="nsew")
+
+            self._code_yscroll = ttk.Scrollbar(ed_body, orient="vertical",
+                                               command=self.code_text.yview)
+            self._code_yscroll.grid(row=0, column=2, sticky="ns")
+            xscroll = ttk.Scrollbar(ed_body, orient="horizontal",
+                                    command=self.code_text.xview)
+            xscroll.grid(row=1, column=1, sticky="ew")
+
+            self.code_text.configure(yscrollcommand=self._on_code_yscroll,
+                                     xscrollcommand=xscroll.set)
+
+            self.gutter.bind("<Button-1>", self._on_gutter_click)
+            self.code_text.bind("<<Modified>>", self._on_code_modified)
+
+            # --- Right pane: screen | variables ---
+            right_pane = ttk.PanedWindow(main_pane, orient="horizontal")
+            main_pane.add(right_pane, weight=2)
+
+            screen_frame = ttk.Frame(right_pane)
+            right_pane.add(screen_frame, weight=2)
 
             self.photo = tk.PhotoImage(
                 width  = self._screen_w * self._zoom,
@@ -883,38 +1296,59 @@ if _HAS_TK:
             self.photo.put("#000000",
                            to=(0, 0, self._screen_w * self._zoom,
                                self._screen_h * self._zoom))
-            self.screen_label = tk.Label(left, image=self.photo, bg="black",
+            self.screen_label = tk.Label(screen_frame, image=self.photo,
+                                         bg="black",
                                          borderwidth=1, relief="sunken")
-            self.screen_label.pack()
+            self.screen_label.pack(pady=(0, 4))
             self.screen_info_var = tk.StringVar(
                 value="Screen %d x %d  (zoom %dx)"
                       % (self._screen_w, self._screen_h, self._zoom))
-            ttk.Label(left, textvariable=self.screen_info_var).pack()
+            ttk.Label(screen_frame,
+                      textvariable=self.screen_info_var).pack(anchor="w")
             self.km_info_var = tk.StringVar(value="km: -")
-            ttk.Label(left, textvariable=self.km_info_var,
-                      foreground="gray").pack()
+            ttk.Label(screen_frame, textvariable=self.km_info_var,
+                      foreground="gray").pack(anchor="w")
 
-            right = ttk.Frame(mid)
-            right.pack(side="left", fill="both", padx=(8, 0))
-            ttk.Label(right, text="Variables").pack(anchor="w")
-            self.var_tree = ttk.Treeview(right, columns=("id", "val"),
-                                         show="headings", height=18)
+            self._build_binary_color(screen_frame)
+
+            var_frame = ttk.Frame(right_pane)
+            right_pane.add(var_frame, weight=1)
+
+            ttk.Label(var_frame, text="Variables").pack(anchor="w")
+            tree_wrap = ttk.Frame(var_frame)
+            tree_wrap.pack(fill="both", expand=True)
+            self.var_tree = ttk.Treeview(tree_wrap,
+                                         columns=("id", "val"),
+                                         show="headings", height=16)
             self.var_tree.heading("id",  text="Index")
             self.var_tree.heading("val", text="Value (dec / bin)")
             self.var_tree.column("id",  width=60,  anchor="e")
-            self.var_tree.column("val", width=260)
-            self.var_tree.pack(fill="both", expand=True)
+            self.var_tree.column("val", width=240)
+            self.var_tree.pack(side="left", fill="both", expand=True)
+            vscroll = ttk.Scrollbar(tree_wrap, orient="vertical",
+                                    command=self.var_tree.yview)
+            vscroll.pack(side="right", fill="y")
+            self.var_tree.configure(yscrollcommand=vscroll.set)
 
-            ttk.Label(right, text="Current instruction").pack(anchor="w", pady=(8, 0))
-            self.cur_text = tk.Text(right, height=3, width=42, wrap="word")
+            ttk.Label(var_frame, text="Current instruction").pack(
+                anchor="w", pady=(8, 0))
+            self.cur_text = tk.Text(var_frame, height=3, width=42, wrap="word")
             self.cur_text.pack(fill="x")
             self.cur_text.config(state="disabled")
 
+            # ---------- bottom: taller output + input ----------
             bot = ttk.Frame(self.root)
             bot.pack(fill="x", padx=6, pady=4)
+
             ttk.Label(bot, text="Output (peripheral 0):").pack(anchor="w")
-            self.out_text = tk.Text(bot, height=6, wrap="word")
-            self.out_text.pack(fill="x")
+            out_wrap = ttk.Frame(bot)
+            out_wrap.pack(fill="x")
+            self.out_text = tk.Text(out_wrap, height=8, wrap="word")
+            self.out_text.pack(side="left", fill="both", expand=True)
+            out_scroll = ttk.Scrollbar(out_wrap, orient="vertical",
+                                       command=self.out_text.yview)
+            out_scroll.pack(side="right", fill="y")
+            self.out_text.configure(yscrollcommand=out_scroll.set)
             self.out_text.config(state="disabled")
 
             in_frame = ttk.Frame(bot)
@@ -923,8 +1357,14 @@ if _HAS_TK:
                       text="Input  (instant: type a line and press Enter to "
                            "feed the program;  once: whole box snapshotted "
                            "on first read):").pack(anchor="w")
-            self.input_text = tk.Text(in_frame, height=3, width=80, wrap="none")
-            self.input_text.pack(fill="x", pady=(2, 0))
+            in_wrap = ttk.Frame(in_frame)
+            in_wrap.pack(fill="x", pady=(2, 0))
+            self.input_text = tk.Text(in_wrap, height=4, wrap="none")
+            self.input_text.pack(side="left", fill="both", expand=True)
+            in_scroll = ttk.Scrollbar(in_wrap, orient="vertical",
+                                      command=self.input_text.yview)
+            in_scroll.pack(side="right", fill="y")
+            self.input_text.configure(yscrollcommand=in_scroll.set)
             self.input_text.bind("<Return>", self._on_input_return)
             self._waiting_var = tk.StringVar(value="")
             ttk.Label(in_frame, textvariable=self._waiting_var,
@@ -953,16 +1393,16 @@ if _HAS_TK:
 
             self._build_param_frame(self.root)
 
-        # ---- keymouse bindings (peripheral 1) ----------------------------
+        # ---------------- keymouse bindings ------------------------------
         def _setup_keymouse_bindings(self):
             lbl = self.screen_label
-            lbl.bind("<Motion>",         self._on_screen_motion)
+            lbl.bind("<Motion>",          self._on_screen_motion)
             lbl.bind("<ButtonPress-1>",   lambda e: self._on_mouse_press(e, 0))
             lbl.bind("<ButtonRelease-1>", self._on_mouse_release)
             lbl.bind("<ButtonPress-3>",   lambda e: self._on_mouse_press(e, 1))
             lbl.bind("<ButtonRelease-3>", self._on_mouse_release)
-            self.root.bind("<KeyPress>",   self._on_key_press)
-            self.root.bind("<KeyRelease>", self._on_key_release)
+            self.root.bind("<KeyPress>",   self._on_key_press,   add="+")
+            self.root.bind("<KeyRelease>", self._on_key_release, add="+")
 
         def _on_screen_motion(self, event):
             x = event.x // max(1, self._zoom)
@@ -1010,7 +1450,6 @@ if _HAS_TK:
                 return
             self._km_key_event = 1
             self._km_key_down  = 0
-            # keep the ASCII from the matching press
             self._refresh_km_info()
 
         def _get_keymouse(self):
@@ -1037,8 +1476,15 @@ if _HAS_TK:
                        self._km_key_ascii & KM_KEY_ASCII))
             except Exception:
                 pass
+            try:
+                pix = self._km_pixel & KM_PIXEL_MASK
+                self.pix_bin_var.set(
+                    "pix=%d  %s" % (pix, _fmt_bin(pix, 12)))
+            except Exception:
+                pass
+            self._sync_palette()
 
-        # ---- Enter in the input box (instant mode) ----------------------
+        # ---------------- input box --------------------------------
         def _on_input_return(self, event):
             if self.input_feed_var.get() != "instant":
                 return None
@@ -1068,7 +1514,7 @@ if _HAS_TK:
             else:
                 self._run_loop()
 
-        # ---- file ops --------------------------------------------------
+        # ---------------- file ops --------------------------------
         def open_file(self):
             path = filedialog.askopenfilename(
                 filetypes=[("esolang source", "*.txt"), ("all files", "*.*")])
@@ -1076,37 +1522,80 @@ if _HAS_TK:
                 return
             try:
                 with open(path, encoding="utf-8") as f:
-                    self.src = f.read()
+                    text = f.read()
+                self.current_path = path
                 self.file_var.set(path)
-                self._compile_source()
+                self._set_code_text(text)
+                self.breakpoints = set()
+                self._compile_from_editor()
             except Exception as e:
                 messagebox.showerror("error", str(e))
-            finally:
-                try: self.screen_label.focus_set()
-                except Exception: pass
+
+        def save_file(self):
+            if not self.current_path:
+                self.current_path = os.path.join(os.getcwd(), "untitled.txt")
+            try:
+                with open(self.current_path, "w", encoding="utf-8") as f:
+                    f.write(self._get_code_text())
+                self.file_var.set(self.current_path)
+            except Exception as e:
+                messagebox.showerror("save error", str(e))
+
+        def save_file_as(self):
+            opts = dict(
+                defaultextension=".txt",
+                filetypes=[("esolang source", "*.txt"), ("all files", "*.*")],
+            )
+            if sys.platform == "win32":
+                opts["confirmoverwrite"] = False
+            path = filedialog.asksaveasfilename(**opts)
+            if not path:
+                return
+            self.current_path = path
+            self.save_file()
 
         def load_clipboard(self):
             try:
-                self.src = self.root.clipboard_get()
+                text = self.root.clipboard_get()
             except Exception as e:
                 messagebox.showerror("clipboard", str(e))
                 return
+            self.current_path = None
             self.file_var.set("<clipboard>")
-            self._compile_source()
-            try: self.screen_label.focus_set()
-            except Exception: pass
+            self._set_code_text(text)
+            self.breakpoints = set()
+            self._compile_from_editor()
 
-        def _compile_source(self):
+        # ---------------- compile / reset -------------------------
+        def _compile_from_editor(self):
+            raw = self._get_code_text()
+            self.src = raw
             try:
-                src = _filter_source(self.src)
+                src, positions = _filter_source(raw)
                 if not src:
                     messagebox.showerror("error", "empty program")
-                    return
-                self.prog = Parser(src).parse()
+                    return False
+                parser = Parser(src, positions)
+                self.prog     = parser.parse()
+                self.line_map = parser.line_map
             except ParseError as e:
                 messagebox.showerror("parse error", str(e))
-                return
-            self.reset()
+                return False
+            self._dirty = False
+            self.code_text.edit_modified(False)
+            self._reset_interp()
+            return True
+
+        def _ensure_compiled(self):
+            if self.prog is not None and not self._dirty:
+                return True
+            return self._compile_from_editor()
+
+        def reset(self):
+            if self.prog is None or self._dirty:
+                self._compile_from_editor()
+            else:
+                self._reset_interp()
 
         def _parse_int(self, var, default):
             try:
@@ -1114,19 +1603,21 @@ if _HAS_TK:
             except Exception:
                 return default
 
-        def reset(self):
+        def _reset_interp(self):
             if self.prog is None:
                 return
             self.running    = False
             self.step_count = 0
             self._waiting_input = False
             self._waiting_var.set("")
+            self._bp_skip_pc     = None
+            self._bp_line_active = None
 
             max_steps = self._parse_int(self.max_steps_var, 50_000_000)
             fps       = self._parse_int(self.fps_var,       60)
             screen_w  = max(1, self._parse_int(self.screen_w_var, DEFAULT_SCREEN_W))
             screen_h  = max(1, self._parse_int(self.screen_h_var, DEFAULT_SCREEN_H))
-            zoom      = max(1, self._parse_int(self.zoom_var,     12))
+            zoom      = max(1, self._parse_int(self.zoom_var,     10))
 
             if (screen_w != self._screen_w or
                 screen_h != self._screen_h or
@@ -1147,13 +1638,13 @@ if _HAS_TK:
             self.last_pixels = bytes(self._screen_w * self._screen_h)
             self._ui_est = 0.008
 
-            # reset keymouse state
             self._km_pixel         = 0
             self._km_mouse_pressed = False
             self._km_mouse_button  = 0
             self._km_key_event     = 0
             self._km_key_down      = 0
             self._km_key_ascii     = 0
+            self._last_palette_color = -1
             self._refresh_km_info()
 
             self._stdin_buf  = _LiveStdin(
@@ -1188,8 +1679,30 @@ if _HAS_TK:
             if s:
                 self.input_text.insert("1.0", s)
 
-        # ---- execution -------------------------------------------------
+        # ---------------- execution -------------------------------
+        def _current_line(self):
+            if self.interp is None or not (0 <= self.interp.pc < len(self.line_map)):
+                return 0
+            return self.line_map[self.interp.pc]
+
+        def _check_breakpoint_auto(self):
+            if not self.breakpoints:
+                return False
+            line = self._current_line()
+            if line == 0 or line not in self.breakpoints:
+                self._bp_skip_pc = None
+                return False
+            if self._bp_skip_pc == self.interp.pc:
+                self._bp_skip_pc = None
+                return False
+            self._bp_skip_pc     = self.interp.pc
+            self._bp_line_active = line
+            self.running         = False
+            return True
+
         def step(self):
+            if not self._ensure_compiled():
+                return False
             if self.interp is None:
                 return False
             if self._waiting_input:
@@ -1210,15 +1723,19 @@ if _HAS_TK:
                 self.step_count += 1
             else:
                 self.running = False
+            self._bp_line_active = None
             self._update_ui()
             return ok
 
         def run(self):
+            if not self._ensure_compiled():
+                return
             if self.interp is None:
                 return
             self._mode = "run"
             self.running = True
-            self._waiting_input = False
+            self._waiting_input   = False
+            self._bp_line_active  = None
             self._waiting_var.set("")
             try: self.screen_label.focus_set()
             except Exception: pass
@@ -1227,17 +1744,23 @@ if _HAS_TK:
         def _run_loop(self):
             if not self.running or self._waiting_input:
                 return
+            if self._check_breakpoint_auto():
+                self._update_ui()
+                return
             if not self.step():
                 return
             delay = max(1, int(1000 / max(1, self.speed_var.get())))
             self.root.after(delay, self._run_loop)
 
         def turbo(self):
+            if not self._ensure_compiled():
+                return
             if self.interp is None:
                 return
             self._mode = "turbo"
             self.running = True
-            self._waiting_input = False
+            self._waiting_input   = False
+            self._bp_line_active  = None
             self._waiting_var.set("")
             try: self.screen_label.focus_set()
             except Exception: pass
@@ -1252,6 +1775,8 @@ if _HAS_TK:
 
             while time.perf_counter() - t_start < exec_budget:
                 if not self.running or self._waiting_input:
+                    break
+                if self._check_breakpoint_auto():
                     break
                 try:
                     ok = self.interp.run_one()
@@ -1286,7 +1811,12 @@ if _HAS_TK:
             if self.interp is None:
                 return
             self.step_var.set(str(self.step_count))
-            self.pc_var.set("%d / %d" % (self.interp.pc, len(self.prog)))
+            pc = self.interp.pc
+            if self._bp_line_active is not None:
+                self.pc_var.set("%d / %d  [BP L%d]"
+                                % (pc, len(self.prog), self._bp_line_active))
+            else:
+                self.pc_var.set("%d / %d" % (pc, len(self.prog)))
 
             tree = self.var_tree
             tree.delete(*tree.get_children())
@@ -1297,9 +1827,9 @@ if _HAS_TK:
 
             self.cur_text.config(state="normal")
             self.cur_text.delete("1.0", "end")
-            if 0 <= self.interp.pc < len(self.prog):
+            if 0 <= pc < len(self.prog):
                 self.cur_text.insert("1.0",
-                                     _node_str(self.prog[self.interp.pc]))
+                                     _node_str(self.prog[pc]))
             self.cur_text.config(state="disabled")
 
             self.out_text.config(state="normal")
@@ -1308,6 +1838,7 @@ if _HAS_TK:
             self.out_text.config(state="disabled")
 
             self._render_screen()
+            self._sync_palette()
 
         def _render_screen(self):
             pixels = self.interp._pixels
@@ -1350,15 +1881,11 @@ def build_argparser():
                    help="accept bare numbers as vl (relaxed spec)")
     p.add_argument("--input-feed", dest="input_feed",
                    choices=("once", "instant"), default=None,
-                   help="GUI stdin feed mode: 'once' snapshots the input box "
-                        "on first read; 'instant' (default) blocks on read() "
-                        "until the user types a line and presses Enter "
-                        "(GUI only; ignored in CLI mode)")
+                   help="GUI stdin feed mode (GUI only)")
     p.add_argument("--fps", type=int, default=60)
     p.add_argument("--scale", type=int, default=None,
                    help="CLI: window = 80x45*scale (default 16);  "
-                        "GUI: initial zoom (default 12)")
-
+                        "GUI: initial zoom (default 10)")
     p.add_argument("--gui", action="store_true",
                    help="open the tkinter single-step debugger")
     return p
@@ -1383,11 +1910,11 @@ def main_cli(args):
         return 0
     scale = args.scale if args.scale is not None else 16
     try:
-        src = _filter_source(raw)
+        src, positions = _filter_source(raw)
         if not src:
             sys.stderr.write("error: empty program\n")
             return 1
-        prog = Parser(src).parse()
+        prog = Parser(src, positions).parse()
         Interp(prog,
                out_mode=args.out,
                in_mode=args.in_mode,
@@ -1419,9 +1946,9 @@ def main_gui(args):
             sys.stderr.write("warning: cannot open %s: %s\n"
                              % (args.source, e))
     root = tk.Tk()
-    root.geometry("1500x1000")
-    root.minsize(1200, 800)
-    zoom = args.scale if args.scale is not None else 12
+    root.geometry("1800x1100")
+    root.minsize(1400, 900)
+    zoom = args.scale if args.scale is not None else 6
     app = DebuggerApp(
         root, src=src,
         in_mode=args.in_mode,
@@ -1432,9 +1959,8 @@ def main_gui(args):
         max_steps=args.max_steps,
         fps=args.fps,
         zoom=zoom,
+        source_path=args.source,
     )
-    if args.source and src is not None:
-        app.file_var.set(args.source)
     root.mainloop()
     return 0
 
