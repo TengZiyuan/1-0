@@ -6,6 +6,7 @@
 Modes:
     python esolang.py prog.txt               pure CLI
     python esolang.py --screen prog.txt      CLI + pygame window
+    python esolang.py --turbo prog.txt       CLI in fast mode (no frame throttle)
     python esolang.py --gui [prog.txt]       tkinter single-step debugger
     python esolang.py < prog.txt             read program from stdin
 """
@@ -185,6 +186,7 @@ class Interp:
                  trace=False, max_steps=50_000_000,
                  screen=False, fps=60,
                  screen_w=320, screen_h=180, scale=4,
+                 turbo=False,
                  stdin=None, stdout=None):
         self.prog       = prog
         self.vars       = {}
@@ -198,6 +200,7 @@ class Interp:
         self.in_mode    = in_mode
         self.trace      = trace
         self.max_steps  = max_steps
+        self.turbo      = turbo
         self.inp        = stdin  or sys.stdin
         self.out        = stdout or sys.stdout
 
@@ -265,14 +268,14 @@ class Interp:
         return isinstance(nd, NumLit)
 
     def _is_vl(self, nd):
-        """vl 类型节点（严格按文档）：
-        - {x,}   x 为数字字面量
-        - {1,n}  n 为数字字面量
-        - [a,b]  Bracket（子结构在 ev 时再验）
-        裸 NumLit 算 vl。
+        """vl node type (strict, per the spec):
+        - {x,}   x is a literal number
+        - {1,n}  n is a literal number
+        - [a,b]  Bracket (children validated later in ev)
+        A bare NumLit is NOT a vl.
         """
         if isinstance(nd, NumLit):
-            return True
+            return False
         if isinstance(nd, Brace):
             if nd.b is None:
                 return isinstance(nd.a, NumLit)
@@ -286,12 +289,13 @@ class Interp:
 
     def _req_num(self, nd, ctx):
         if not isinstance(nd, NumLit):
-            raise ParseError("%s: 需要 num, 得到 %s" % (ctx, _node_str(nd)))
+            raise ParseError("%s: need num, got %s" % (ctx, _node_str(nd)))
 
     def _req_vl(self, nd, ctx):
         if not self._is_vl(nd):
-            raise ParseError("%s: 需要 vl ({x,}/{1,n}/[a,b]), 得到 %s"
-                             % (ctx, _node_str(nd)))
+            raise ParseError(
+                "%s: need vl ({x,}/{1,n}/[a,b]), got %s"
+                % (ctx, _node_str(nd)))
 
     # ---- variable / peripheral access ----
     def lval(self, nd):
@@ -361,67 +365,68 @@ class Interp:
             return nd.v
 
         if isinstance(nd, Brace):
-            # {x,} : vl, 返回字面量 x
+            # {x,} : vl, return literal x
             if nd.b is None:
                 if not isinstance(nd.a, NumLit):
                     raise ParseError(
-                        "{x,} 需要数字字面量, 得到 %s" % _node_str(nd.a))
+                        "{x,} requires a literal number, got %s"
+                        % _node_str(nd.a))
                 return nd.a.v
 
-            # {0, a} : co, 赋值 —— 严格校验
+            # {0, a} : co, assignment -- strict validation
             if isinstance(nd.a, NumLit) and nd.a.v == 0:
                 if not isinstance(nd.b, Brace) or nd.b.b is None:
                     raise ParseError(
-                        "{0,%s}: 赋值语句必须写成 {0,{值,编号}},"
-                        " a 必须是完整 Brace" % _node_str(nd.b))
+                        "{0,%s}: assignment must be {0,{value,index}}; "
+                        "a must be a complete Brace" % _node_str(nd.b))
                 lst_a = nd.b.a
                 rst_a = nd.b.b
                 self._req_vl(
                     lst_a,
-                    "{0,{%s,%s}} 左子树"
+                    "{0,{%s,%s}} left subtree"
                     % (_node_str(lst_a), _node_str(rst_a)))
                 self._req_num(
                     rst_a,
-                    "{0,{%s,%s}} 右子树"
+                    "{0,{%s,%s}} right subtree"
                     % (_node_str(lst_a), _node_str(rst_a)))
                 tgt = rst_a.v
                 val = self.ev(lst_a)
                 self.setvar(tgt, val)
                 return None
 
-            # {1, a} : vl, 读变量
+            # {1, a} : vl, read variable
             if isinstance(nd.a, NumLit) and nd.a.v == 1:
                 if not isinstance(nd.b, NumLit):
                     raise ParseError(
-                        "{1,%s}: 读变量需要数字编号"
+                        "{1,%s}: read requires a numeric index"
                         % _node_str(nd.b))
                 return self.getvar(nd.b.v)
 
-            # {a, b} : co, 定义变量 —— 严格校验
+            # {a, b} : co, define variable -- strict validation
             self._req_vl(
                 nd.a,
-                "{%s,%s} 定义变量的 a"
+                "{%s,%s} a of variable definition"
                 % (_node_str(nd.a), _node_str(nd.b)))
             self._req_num(
                 nd.b,
-                "{%s,%s} 定义变量的 b"
+                "{%s,%s} b of variable definition"
                 % (_node_str(nd.a), _node_str(nd.b)))
             val = self.ev(nd.a)
             self.define(nd.b.v, val)
             return None
 
         if isinstance(nd, Bracket):
-            # [a, b] : vl, al(a, lst(b), rst(b)) —— 严格校验
-            self._req_num(nd.a, "[%s,...] 的操作码" % _node_str(nd.a))
+            # [a, b] : vl, al(a, lst(b), rst(b)) -- strict validation
+            self._req_num(nd.a, "[%s,...] op code" % _node_str(nd.a))
             if not isinstance(nd.b, Brace) or nd.b.b is None:
                 raise ParseError(
-                    "[%s,%s]: b 必须是完整 Brace {vl,vl}"
+                    "[%s,%s]: b must be a complete Brace {vl,vl}"
                     % (_node_str(nd.a), _node_str(nd.b)))
             self._req_vl(
-                nd.b.a, "[%s,{%s,%s}] 的左操作数"
+                nd.b.a, "[%s,{%s,%s}] left operand"
                 % (_node_str(nd.a), _node_str(nd.b.a), _node_str(nd.b.b)))
             self._req_vl(
-                nd.b.b, "[%s,{%s,%s}] 的右操作数"
+                nd.b.b, "[%s,{%s,%s}] right operand"
                 % (_node_str(nd.a), _node_str(nd.b.a), _node_str(nd.b.b)))
             op = nd.a.v
             l = self.ev(nd.b.a)
@@ -431,29 +436,29 @@ class Interp:
                       0 if r is None else r) & MASK64
 
         if isinstance(nd, Paren):
-            # (, a) : co, 标签定义 (no-op)
+            # (, a) : co, label definition (no-op at runtime)
             if nd.a is None:
                 return None
-            # (a, b) : co, 条件跳转 —— 严格校验
-            self._req_num(nd.a, "(%s,...) 的 cond code" % _node_str(nd.a))
+            # (a, b) : co, conditional jump -- strict validation
+            self._req_num(nd.a, "(%s,...) cond code" % _node_str(nd.a))
             if not isinstance(nd.b, Brace) or nd.b.b is None:
                 raise ParseError(
-                    "(%s,%s): b 必须是 Brace {label,{c1,c2}}"
+                    "(%s,%s): b must be a Brace {label,{c1,c2}}"
                     % (_node_str(nd.a), _node_str(nd.b)))
             self._req_num(
-                nd.b.a, "(%s,{%s,...}) 的标签号"
+                nd.b.a, "(%s,{%s,...}) label index"
                 % (_node_str(nd.a), _node_str(nd.b.a)))
             inner = nd.b.b
             if not isinstance(inner, Brace) or inner.b is None:
                 raise ParseError(
-                    "(%s,{%s,%s}): b 的右子树必须是 Brace {c1,c2}"
+                    "(%s,{%s,%s}): right subtree of b must be a Brace {c1,c2}"
                     % (_node_str(nd.a), _node_str(nd.b.a), _node_str(inner)))
             self._req_vl(
-                inner.a, "(%s,{%s,{%s,%s}}) 的 c1"
+                inner.a, "(%s,{%s,{%s,%s}}) c1"
                 % (_node_str(nd.a), _node_str(nd.b.a),
                    _node_str(inner.a), _node_str(inner.b)))
             self._req_vl(
-                inner.b, "(%s,{%s,{%s,%s}}) 的 c2"
+                inner.b, "(%s,{%s,{%s,%s}}) c2"
                 % (_node_str(nd.a), _node_str(nd.b.a),
                    _node_str(inner.a), _node_str(inner.b)))
             code = nd.a.v
@@ -486,7 +491,7 @@ class Interp:
         steps = 0
         while self.run_one():
             steps += 1
-            if self._surface is not None:
+            if self._surface is not None and not self.turbo:
                 self._maybe_tick()
             if steps > self.max_steps:
                 raise RuntimeError("step limit exceeded")
@@ -526,7 +531,7 @@ class Interp:
 # GUI helpers
 # ----------------------------------------------------------------------
 class _LiveStdin:
-    """动态从 GUI 输入框读取内容。第一次 read 时取输入框文本，之后从 buffer 消费。"""
+    """Read stdin from the GUI input box on first use, then consume from buffer."""
     def __init__(self, get_text):
         self._get_text = get_text
         self._buf = None
@@ -602,7 +607,7 @@ if _HAS_TK:
 
         # ---------------- parameter panel ----------------
         def _build_param_frame(self, parent):
-            frame = ttk.LabelFrame(parent, text="参数 (点 Reset 生效)")
+            frame = ttk.LabelFrame(parent, text="Parameters (apply on Reset)")
             frame.pack(fill="x", padx=6, pady=4)
 
             row1 = ttk.Frame(frame)
@@ -624,7 +629,7 @@ if _HAS_TK:
 
             row2 = ttk.Frame(frame)
             row2.pack(fill="x", pady=(4, 0))
-            ttk.Label(row2, text="屏幕 W:").pack(side="left", padx=(4, 2))
+            ttk.Label(row2, text="Screen W:").pack(side="left", padx=(4, 2))
             self.screen_w_var = tk.StringVar(value=str(self.params['screen_w']))
             ttk.Entry(row2, textvariable=self.screen_w_var,
                       width=5).pack(side="left")
@@ -636,35 +641,36 @@ if _HAS_TK:
             self.zoom_var = tk.StringVar(value=str(self.params['zoom']))
             ttk.Entry(row2, textvariable=self.zoom_var,
                       width=4).pack(side="left")
-            ttk.Label(row2, text="(窗口 = W×zoom, H×zoom)",
+            ttk.Label(row2, text="(window = W x zoom, H x zoom)",
                       foreground="gray").pack(side="left", padx=(12, 0))
 
         # ---------------- UI ----------------
         def _build_ui(self):
-            # 文件
+            # File
             top = ttk.Frame(self.root); top.pack(fill="x", padx=6, pady=4)
-            ttk.Label(top, text="程序文件:").pack(side="left")
-            self.file_var = tk.StringVar(value="<未加载>")
+            ttk.Label(top, text="Program file:").pack(side="left")
+            self.file_var = tk.StringVar(value="<not loaded>")
             ttk.Label(top, textvariable=self.file_var).pack(side="left", padx=6)
-            ttk.Button(top, text="打开...",
+            ttk.Button(top, text="Open...",
                        command=self.open_file).pack(side="left")
-            ttk.Button(top, text="从剪贴板",
+            ttk.Button(top, text="From clipboard",
                        command=self.load_clipboard).pack(side="left", padx=4)
 
-            # 控制栏
+            # Control bar
             ctl = ttk.Frame(self.root); ctl.pack(fill="x", padx=6, pady=4)
-            ttk.Button(ctl, text="▶ Run",    command=self.run).pack(side="left")
-            ttk.Button(ctl, text="⏸ Pause",  command=self.pause).pack(side="left", padx=4)
-            ttk.Button(ctl, text="⏭ Step",   command=self.step).pack(side="left")
-            ttk.Button(ctl, text="↺ Reset",
-                       command=self.reset).pack(side="left", padx=4)
+            ttk.Button(ctl, text="\u25b6 Run",    command=self.run).pack(side="left")
+            ttk.Button(ctl, text="\u26a1 Turbo",  command=self.turbo).pack(side="left", padx=4)
+            ttk.Button(ctl, text="\u23f8 Pause",  command=self.pause).pack(side="left")
+            ttk.Button(ctl, text="\u23ed Step",   command=self.step).pack(side="left", padx=4)
+            ttk.Button(ctl, text="\u21ba Reset",
+                       command=self.reset).pack(side="left")
 
-            ttk.Label(ctl, text="步数:").pack(side="left", padx=(20, 2))
+            ttk.Label(ctl, text="Steps:").pack(side="left", padx=(20, 2))
             self.step_var = tk.StringVar(value="0")
             ttk.Label(ctl, textvariable=self.step_var,
                       width=8).pack(side="left")
 
-            ttk.Label(ctl, text="速度:").pack(side="left", padx=(20, 2))
+            ttk.Label(ctl, text="Speed:").pack(side="left", padx=(20, 2))
             self.speed_var = tk.IntVar(value=10)
             ttk.Scale(ctl, from_=1, to=100, variable=self.speed_var,
                       orient="horizontal", length=180).pack(side="left")
@@ -676,7 +682,7 @@ if _HAS_TK:
             ttk.Label(ctl, textvariable=self.pc_var,
                       width=14).pack(side="left")
 
-            # 屏幕 + 变量
+            # Screen + variables
             mid = ttk.Frame(self.root)
             mid.pack(fill="both", expand=True, padx=6, pady=4)
             left = ttk.Frame(mid)
@@ -693,30 +699,30 @@ if _HAS_TK:
                                          borderwidth=1, relief="sunken")
             self.screen_label.pack()
             self.screen_info_var = tk.StringVar(
-                value="屏幕 %d×%d  (显示 %dx)"
+                value="Screen %d x %d  (zoom %dx)"
                       % (self._screen_w, self._screen_h, self._zoom))
             ttk.Label(left, textvariable=self.screen_info_var).pack()
 
             right = ttk.Frame(mid)
             right.pack(side="left", fill="both", padx=(8, 0))
-            ttk.Label(right, text="变量").pack(anchor="w")
+            ttk.Label(right, text="Variables").pack(anchor="w")
             self.var_tree = ttk.Treeview(right, columns=("id", "val"),
                                          show="headings", height=18)
-            self.var_tree.heading("id",  text="编号")
-            self.var_tree.heading("val", text="值 (十进制 / 二进制)")
+            self.var_tree.heading("id",  text="Index")
+            self.var_tree.heading("val", text="Value (dec / bin)")
             self.var_tree.column("id",  width=60,  anchor="e")
             self.var_tree.column("val", width=260)
             self.var_tree.pack(fill="both", expand=True)
 
-            ttk.Label(right, text="当前指令").pack(anchor="w", pady=(8, 0))
+            ttk.Label(right, text="Current instruction").pack(anchor="w", pady=(8, 0))
             self.cur_text = tk.Text(right, height=3, width=42, wrap="word")
             self.cur_text.pack(fill="x")
             self.cur_text.config(state="disabled")
 
-            # 输出 + 输入 + 模式
+            # Output + input + modes
             bot = ttk.Frame(self.root)
             bot.pack(fill="x", padx=6, pady=4)
-            ttk.Label(bot, text="输出 (peripheral 0):").pack(anchor="w")
+            ttk.Label(bot, text="Output (peripheral 0):").pack(anchor="w")
             self.out_text = tk.Text(bot, height=6, wrap="word")
             self.out_text.pack(fill="x")
             self.out_text.config(state="disabled")
@@ -724,7 +730,7 @@ if _HAS_TK:
             in_frame = ttk.Frame(bot)
             in_frame.pack(fill="x", pady=(4, 0))
             ttk.Label(in_frame,
-                      text="输入 (支持多行；运行时实时生效):").pack(anchor="w")
+                      text="Input (multi-line; live during run):").pack(anchor="w")
             self.input_text = tk.Text(in_frame, height=3, width=80, wrap="none")
             self.input_text.insert("1.0", "10")
             self.input_text.pack(fill="x", pady=(2, 0))
@@ -742,10 +748,10 @@ if _HAS_TK:
                          values=("char", "int"), width=6,
                          state="readonly").pack(side="left")
             ttk.Label(mode_frame,
-                      text="(--in/--out 在 Reset 时生效)",
+                      text="(--in/--out apply on Reset)",
                       foreground="gray").pack(side="left", padx=(12, 0))
 
-            # 参数面板
+            # Parameter panel
             self._build_param_frame(self.root)
 
         # ---------------- file ops ----------------
@@ -813,7 +819,7 @@ if _HAS_TK:
                 self.photo.put("#000000", to=(0, 0, new_w, new_h))
                 self.screen_label.config(image=self.photo)
                 self.screen_info_var.set(
-                    "屏幕 %d×%d  (显示 %dx)" % (screen_w, screen_h, zoom))
+                    "Screen %d x %d  (zoom %dx)" % (screen_w, screen_h, zoom))
 
             self.photo.put("#000000",
                            to=(0, 0, self._screen_w * self._zoom,
@@ -867,6 +873,29 @@ if _HAS_TK:
                 return
             delay = max(1, int(1000 / max(1, self.speed_var.get())))
             self.root.after(delay, self._run_loop)
+
+        # ---- turbo: many steps per UI tick, throttled only by UI refresh ----
+        def turbo(self):
+            if self.interp is None:
+                return
+            self.running = True
+            self._turbo_loop()
+
+        def _turbo_loop(self):
+            if not self.running:
+                return
+            BATCH = 5000
+            for _ in range(BATCH):
+                if not self.running:
+                    return
+                ok = self.interp.run_one()
+                if not ok:
+                    self.running = False
+                    break
+                self.step_count += 1
+            self._update_ui()
+            # schedule next batch immediately (0 ms -> fastest UI refresh)
+            self.root.after(0, self._turbo_loop)
 
         def pause(self):
             self.running = False
@@ -935,6 +964,8 @@ def build_argparser():
 
     p.add_argument("--screen", action="store_true",
                    help="open a pygame window (CLI mode)")
+    p.add_argument("--turbo", action="store_true",
+                   help="fast mode: skip pygame frame throttle")
     p.add_argument("--fps", type=int, default=60)
     p.add_argument("--scale", type=int, default=None,
                    help="CLI: window = 320x180*scale (default 4);  "
@@ -973,7 +1004,8 @@ def main_cli(args):
                max_steps=args.max_steps,
                screen=args.screen,
                fps=args.fps,
-               scale=scale).run()
+               scale=scale,
+               turbo=args.turbo).run()
     except (ParseError, RuntimeError) as e:
         sys.stderr.write("error: %s\n" % e)
         return 1
