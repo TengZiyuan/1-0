@@ -12,7 +12,10 @@ Modes:
     python esolang.py < prog.txt             read program from stdin
 
 Default logical screen: 80 x 45 (RRRGGGBB 8-bit colour).
-GUI stdin defaults to --input-feed instant.
+GUI stdin:
+    --input-feed once     snapshot the input box on first read
+    --input-feed instant  (default) interactive: read() blocks (pauses the
+                          interpreter) until you type a line and press Enter
 """
 
 import sys
@@ -540,36 +543,55 @@ class Interp:
 # ----------------------------------------------------------------------
 # GUI helpers
 # ----------------------------------------------------------------------
-class _LiveStdin:
-    """Read stdin from the GUI input box.
+class _NeedInput(Exception):
+    """Raised by _LiveStdin in instant mode when nothing has been provided."""
+    pass
 
-    feed == 'once'    : snapshot the box on first read, then consume buffer.
-    feed == 'instant' : every read pulls the current text from the box and
-                        removes what was consumed, so the user can keep
-                        typing while the program runs.
+
+class _LiveStdin:
+    """GUI stdin adapter.
+
+    feed == 'once'    : snapshot the input box on first read, then consume
+                        the snapshot. The box is never touched afterwards.
+    feed == 'instant' : read() only consumes a "pending line" that the user
+                        has committed with Enter. If nothing is pending,
+                        _NeedInput is raised so the GUI can pause the
+                        interpreter and show a "waiting for input" hint.
     """
-    def __init__(self, get_text, set_text=None, feed="once"):
+    def __init__(self, get_text, set_text=None, get_feed=None):
         self._get_text = get_text
         self._set_text = set_text
-        self._feed     = feed
-        self._buf      = None
+        self._get_feed = get_feed or (lambda: "once")
+        self._buf      = None   # once-mode snapshot
+        self._pending  = ""     # instant-mode committed characters
+
+    def _feed(self):
+        try:
+            return self._get_feed()
+        except Exception:
+            return "once"
 
     def _fill_once(self):
         if self._buf is None:
             self._buf = self._get_text()
 
+    # -- called by GUI on Enter --------------------------------------------
+    def provide(self, text):
+        self._pending += text
+
+    # -- stdio interface ---------------------------------------------------
     def read(self, n=-1):
-        if self._feed == "instant":
-            text = self._get_text()
+        if self._feed() == "instant":
+            if not self._pending:
+                raise _NeedInput()
             if n < 0:
-                r = text
-                if self._set_text:
-                    self._set_text("")
+                r = self._pending
+                self._pending = ""
                 return r
-            r = text[:n]
-            if self._set_text:
-                self._set_text(text[n:])
+            r = self._pending[:n]
+            self._pending = self._pending[n:]
             return r
+        # once mode
         self._fill_once()
         if n < 0:
             r = self._buf
@@ -580,18 +602,18 @@ class _LiveStdin:
         return r
 
     def readline(self):
-        if self._feed == "instant":
-            text = self._get_text()
-            idx = text.find("\n")
+        if self._feed() == "instant":
+            if not self._pending:
+                raise _NeedInput()
+            idx = self._pending.find("\n")
             if idx < 0:
-                r = text
-                if self._set_text:
-                    self._set_text("")
+                r = self._pending
+                self._pending = ""
                 return r
-            r = text[:idx+1]
-            if self._set_text:
-                self._set_text(text[idx+1:])
+            r = self._pending[:idx+1]
+            self._pending = self._pending[idx+1:]
             return r
+        # once mode
         self._fill_once()
         idx = self._buf.find("\n")
         if idx < 0:
@@ -616,6 +638,9 @@ if _HAS_TK:
             self.interp     = None
             self.running    = False
             self.step_count = 0
+            self._mode      = "run"          # "run" | "turbo"
+            self._waiting_input = False
+            self._stdin_buf = None
 
             self.params = {
                 'in_mode':    kwargs.get('in_mode',    'int'),
@@ -772,10 +797,15 @@ if _HAS_TK:
             in_frame = ttk.Frame(bot)
             in_frame.pack(fill="x", pady=(4, 0))
             ttk.Label(in_frame,
-                      text="Input (multi-line; live during run):").pack(anchor="w")
+                      text="Input  (instant: type a line and press Enter to "
+                           "feed the program;  once: whole box snapshotted "
+                           "on first read):").pack(anchor="w")
             self.input_text = tk.Text(in_frame, height=3, width=80, wrap="none")
-            self.input_text.insert("1.0", "10")
             self.input_text.pack(fill="x", pady=(2, 0))
+            self.input_text.bind("<Return>", self._on_input_return)
+            self._waiting_var = tk.StringVar(value="")
+            ttk.Label(in_frame, textvariable=self._waiting_var,
+                      foreground="#c00000").pack(anchor="w")
 
             mode_frame = ttk.Frame(bot)
             mode_frame.pack(fill="x", pady=(4, 0))
@@ -795,11 +825,42 @@ if _HAS_TK:
                          values=("once", "instant"), width=8,
                          state="readonly").pack(side="left")
             ttk.Label(mode_frame,
-                      text="(--in/--out/feed/lenient apply on Reset)",
+                      text="(--in/--out/lenient apply on Reset;  feed is live)",
                       foreground="gray").pack(side="left", padx=(12, 0))
 
             self._build_param_frame(self.root)
 
+        # ---- Enter in the input box (instant mode) ----------------------
+        def _on_input_return(self, event):
+            if self.input_feed_var.get() != "instant":
+                return None                     # once mode: insert newline
+            if self._stdin_buf is None:
+                return "break"
+            text = self._get_input_text()
+            if not text and not self._waiting_input:
+                return "break"                  # ignore stray Enter
+            self._stdin_buf.provide(text + "\n")
+            self._set_input_text("")
+            if self._waiting_input:
+                self._waiting_input = False
+                self._waiting_var.set("")
+                self._update_ui()
+                if self.running:
+                    self._resume_loop()
+            return "break"
+
+        def _on_need_input(self):
+            self._waiting_input = True
+            self._waiting_var.set(
+                "\u23f3 waiting for input - type a line and press Enter")
+
+        def _resume_loop(self):
+            if self._mode == "turbo":
+                self._turbo_loop()
+            else:
+                self._run_loop()
+
+        # ---- file ops --------------------------------------------------
         def open_file(self):
             path = filedialog.askopenfilename(
                 filetypes=[("esolang source", "*.txt"), ("all files", "*.*")])
@@ -845,6 +906,8 @@ if _HAS_TK:
                 return
             self.running    = False
             self.step_count = 0
+            self._waiting_input = False
+            self._waiting_var.set("")
 
             max_steps = self._parse_int(self.max_steps_var, 50_000_000)
             fps       = self._parse_int(self.fps_var,       60)
@@ -874,7 +937,7 @@ if _HAS_TK:
             self._stdin_buf  = _LiveStdin(
                 self._get_input_text,
                 set_text=self._set_input_text,
-                feed=self.input_feed_var.get(),
+                get_feed=self.input_feed_var.get,
             )
             self._stdout_buf = io.StringIO()
 
@@ -902,11 +965,20 @@ if _HAS_TK:
             if s:
                 self.input_text.insert("1.0", s)
 
+        # ---- execution -------------------------------------------------
         def step(self):
             if self.interp is None:
                 return False
+            if self._waiting_input:
+                # let the user retry after possibly typing something
+                self._waiting_input = False
+                self._waiting_var.set("")
             try:
                 ok = self.interp.run_one()
+            except _NeedInput:
+                self._on_need_input()
+                self._update_ui()
+                return False
             except (ParseError, RuntimeError) as e:
                 self.running = False
                 self._update_ui()
@@ -922,14 +994,16 @@ if _HAS_TK:
         def run(self):
             if self.interp is None:
                 return
+            self._mode = "run"
             self.running = True
+            self._waiting_input = False
+            self._waiting_var.set("")
             self._run_loop()
 
         def _run_loop(self):
-            if not self.running:
+            if not self.running or self._waiting_input:
                 return
             if not self.step():
-                self.running = False
                 return
             delay = max(1, int(1000 / max(1, self.speed_var.get())))
             self.root.after(delay, self._run_loop)
@@ -938,22 +1012,27 @@ if _HAS_TK:
         def turbo(self):
             if self.interp is None:
                 return
+            self._mode = "turbo"
             self.running = True
+            self._waiting_input = False
+            self._waiting_var.set("")
             self._turbo_loop()
 
         def _turbo_loop(self):
-            if not self.running:
+            if not self.running or self._waiting_input:
                 return
             t_start = time.perf_counter()
             target  = 1.0 / 60.0
-            ui_est  = self._ui_est
-            exec_budget = max(0.001, target - ui_est)
+            exec_budget = max(0.001, target - self._ui_est)
 
             while time.perf_counter() - t_start < exec_budget:
-                if not self.running:
-                    return
+                if not self.running or self._waiting_input:
+                    break
                 try:
                     ok = self.interp.run_one()
+                except _NeedInput:
+                    self._on_need_input()
+                    break
                 except (ParseError, RuntimeError) as e:
                     self.running = False
                     self._update_ui()
@@ -968,7 +1047,7 @@ if _HAS_TK:
             self._update_ui()
             self._ui_est = time.perf_counter() - ui_t0
 
-            if self.running:
+            if self.running and not self._waiting_input:
                 elapsed = time.perf_counter() - t_start
                 delay = max(0, int((target - elapsed) * 1000))
                 self.root.after(delay, self._turbo_loop)
@@ -976,6 +1055,7 @@ if _HAS_TK:
         def pause(self):
             self.running = False
 
+        # ---- UI refresh -------------------------------------------------
         def _update_ui(self):
             if self.interp is None:
                 return
@@ -1043,10 +1123,11 @@ def build_argparser():
     p.add_argument("--lenient", action="store_true",
                    help="accept bare numbers as vl (relaxed spec)")
     p.add_argument("--input-feed", dest="input_feed",
-                   choices=("once", "instant"), default="instant",
+                   choices=("once", "instant"), default=None,
                    help="GUI stdin feed mode: 'once' snapshots the input box "
-                        "on first read; 'instant' reads the box live on every "
-                        "read (GUI only)")
+                        "on first read; 'instant' (default) blocks on read() "
+                        "until the user types a line and presses Enter "
+                        "(GUI only; ignored in CLI mode)")
     p.add_argument("--fps", type=int, default=60)
     p.add_argument("--scale", type=int, default=None,
                    help="CLI: window = 80x45*scale (default 16);  "
@@ -1067,6 +1148,9 @@ def _load_source(source):
 
 
 def main_cli(args):
+    if args.input_feed is not None:
+        sys.stderr.write(
+            "note: --input-feed is GUI only; ignored in CLI mode\n")
     raw = _load_source(args.source)
     if raw is None:
         build_argparser().print_help()
@@ -1116,7 +1200,7 @@ def main_gui(args):
         root, src=src,
         in_mode=args.in_mode,
         out_mode=args.out,
-        input_feed=args.input_feed,
+        input_feed=args.input_feed or "instant",
         trace=args.trace,
         lenient=args.lenient,
         max_steps=args.max_steps,
