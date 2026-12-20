@@ -12,7 +12,21 @@ Modes:
     python esolang.py < prog.txt             read program from stdin
 
 Default logical screen: 80 x 45 (RRRGGGBB 8-bit colour).
-GUI stdin:
+
+Peripheral 1 (keymouse) packed format (32-bit, read-only):
+
+    bits 31-12  (20 bits): mouse pixel index (y*W + x)
+    bit  11     (1 bit):   mouse button currently pressed  (0/1)
+    bit  10     (1 bit):   which button  (0 = left, 1 = right)
+    bit   9     (1 bit):   key event present (1 if a key event happened)
+    bit   8     (1 bit):   key state: 1 = pressed, 0 = released
+    bits  7-0   (8 bits):  ASCII code of the key (0 if none)
+
+Mouse bits reflect the *current* state. Keyboard bits are *event-based* and
+stay sticky until the next keyboard event - compare with the previous read
+to detect a fresh press/release.
+
+GUI stdin modes:
     --input-feed once     snapshot the input box on first read
     --input-feed instant  (default) interactive: read() blocks (pauses the
                           interpreter) until you type a line and press Enter
@@ -205,6 +219,13 @@ def _node_str(nd):
 DEFAULT_SCREEN_W = 80
 DEFAULT_SCREEN_H = 45
 
+KM_PIXEL_MASK   = 0xFFFFF     # 20 bits
+KM_MOUSE_PRESS  = 1 << 11
+KM_MOUSE_RIGHT  = 1 << 10
+KM_KEY_EVENT    = 1 << 9
+KM_KEY_DOWN     = 1 << 8
+KM_KEY_ASCII    = 0xFF
+
 
 class Interp:
     def __init__(self, prog,
@@ -215,6 +236,7 @@ class Interp:
                  screen_h=DEFAULT_SCREEN_H,
                  scale=16,
                  turbo=False, lenient=False,
+                 keymouse_getter=None,
                  stdin=None, stdout=None):
         self.prog       = prog
         self.vars       = {}
@@ -232,6 +254,14 @@ class Interp:
         self.lenient    = lenient
         self.inp        = stdin  or sys.stdin
         self.out        = stdout or sys.stdout
+
+        # keymouse state (peripheral 1)
+        self._keymouse_getter = keymouse_getter
+        self.keymouse         = 0
+        self._py_key_event    = 0
+        self._py_key_down     = 0
+        self._py_key_ascii    = 0
+        self._last_input_poll = 0.0
 
         self.screen_w   = screen_w
         self.screen_h   = screen_h
@@ -341,6 +371,11 @@ class Interp:
             except Exception:
                 return 0
         if idx == 1:
+            if self._keymouse_getter is not None:
+                return self._keymouse_getter() & 0xFFFFFFFF
+            if self._pg is not None:
+                self._poll_pygame_input()
+                return self.keymouse
             return 0
         if idx == 2:
             return int(time.time())
@@ -380,6 +415,83 @@ class Interp:
             color = (r3 * 255 // 7, g3 * 255 // 7, b2 * 255 // 3)
             self._logical.set_at((x, y), color)
 
+    # ---- pygame input polling -------------------------------------------
+    @staticmethod
+    def _ev_ascii(ev):
+        u = getattr(ev, "unicode", "")
+        if u and len(u) == 1:
+            return ord(u) & 0xFF
+        k = getattr(ev, "key", 0)
+        if 0 <= k < 128:
+            return k
+        return 0
+
+    def _poll_pygame_input(self, force=False):
+        now = time.perf_counter()
+        if not force and now - self._last_input_poll < 0.005:
+            return
+        self._last_input_poll = now
+        pg = self._pg
+        if pg is None:
+            return
+
+        # keyboard events (event-based, sticky until the next event)
+        for ev in pg.event.get():
+            if ev.type == pg.QUIT:
+                self.quit = True
+                return
+            elif ev.type == pg.KEYDOWN:
+                self._py_key_event = 1
+                self._py_key_down  = 1
+                a = self._ev_ascii(ev)
+                if a:
+                    self._py_key_ascii = a
+            elif ev.type == pg.KEYUP:
+                self._py_key_event = 1
+                self._py_key_down  = 0
+                # keep the ASCII from the matching KEYDOWN; only overwrite
+                # if we never saw a KEYDOWN for this key
+                if not self._py_key_ascii:
+                    a = self._ev_ascii(ev)
+                    if a:
+                        self._py_key_ascii = a
+
+        # mouse state (current)
+        mouse_pressed = 0
+        mouse_button  = 0
+        try:
+            btns = pg.mouse.get_pressed()
+            if btns[0]:
+                mouse_pressed = 1
+                mouse_button  = 0
+            elif len(btns) > 2 and btns[2]:
+                mouse_pressed = 1
+                mouse_button  = 1
+        except Exception:
+            pass
+
+        # mouse position -> pixel index
+        try:
+            mx, my = pg.mouse.get_pos()
+        except Exception:
+            mx, my = 0, 0
+        lx = mx // max(1, self.scale)
+        ly = my // max(1, self.scale)
+        if 0 <= lx < self.screen_w and 0 <= ly < self.screen_h:
+            pix = ly * self.screen_w + lx
+        else:
+            pix = 0
+
+        self.keymouse = (
+            ((pix & KM_PIXEL_MASK) << 12) |
+            (mouse_pressed << 11) |
+            (mouse_button  << 10) |
+            (self._py_key_event << 9) |
+            (self._py_key_down  << 8) |
+            (self._py_key_ascii & KM_KEY_ASCII)
+        ) & 0xFFFFFFFF
+
+    # ---- evaluation -----------------------------------------------------
     def ev(self, nd):
         if isinstance(nd, NumLit):
             return nd.v
@@ -504,8 +616,11 @@ class Interp:
         steps = 0
         while self.run_one():
             steps += 1
-            if self._surface is not None and not self.turbo:
-                self._maybe_tick()
+            if self._surface is not None:
+                if self.turbo:
+                    self._poll_pygame_input()
+                else:
+                    self._maybe_tick()
             if steps > self.max_steps:
                 raise RuntimeError("step limit exceeded")
         if self._surface is not None:
@@ -519,10 +634,9 @@ class Interp:
         if now - self._last_tick < interval:
             return
         self._last_tick = now
-        for ev in self._pg.event.get():
-            if ev.type == self._pg.QUIT:
-                self.quit = True
-                return
+        self._poll_pygame_input(force=True)
+        if self.quit:
+            return
         self._pg.transform.scale(
             self._logical, self._surface.get_size(), self._surface)
         self._pg.display.flip()
@@ -533,10 +647,7 @@ class Interp:
         self._pg.display.flip()
         sys.stderr.write("[screen] halted; close the window to exit\n")
         while not self.quit:
-            for ev in self._pg.event.get():
-                if ev.type == self._pg.QUIT:
-                    self.quit = True
-                    break
+            self._poll_pygame_input(force=True)
             self._pg.time.wait(30)
 
 
@@ -562,8 +673,8 @@ class _LiveStdin:
         self._get_text = get_text
         self._set_text = set_text
         self._get_feed = get_feed or (lambda: "once")
-        self._buf      = None   # once-mode snapshot
-        self._pending  = ""     # instant-mode committed characters
+        self._buf      = None
+        self._pending  = ""
 
     def _feed(self):
         try:
@@ -575,11 +686,9 @@ class _LiveStdin:
         if self._buf is None:
             self._buf = self._get_text()
 
-    # -- called by GUI on Enter --------------------------------------------
     def provide(self, text):
         self._pending += text
 
-    # -- stdio interface ---------------------------------------------------
     def read(self, n=-1):
         if self._feed() == "instant":
             if not self._pending:
@@ -591,7 +700,6 @@ class _LiveStdin:
             r = self._pending[:n]
             self._pending = self._pending[n:]
             return r
-        # once mode
         self._fill_once()
         if n < 0:
             r = self._buf
@@ -613,7 +721,6 @@ class _LiveStdin:
             r = self._pending[:idx+1]
             self._pending = self._pending[idx+1:]
             return r
-        # once mode
         self._fill_once()
         idx = self._buf.find("\n")
         if idx < 0:
@@ -638,9 +745,17 @@ if _HAS_TK:
             self.interp     = None
             self.running    = False
             self.step_count = 0
-            self._mode      = "run"          # "run" | "turbo"
+            self._mode      = "run"
             self._waiting_input = False
             self._stdin_buf = None
+
+            # keymouse state (peripheral 1)
+            self._km_pixel          = 0
+            self._km_mouse_pressed  = False
+            self._km_mouse_button   = 0       # 0 = left, 1 = right
+            self._km_key_event      = 0
+            self._km_key_down       = 0
+            self._km_key_ascii      = 0
 
             self.params = {
                 'in_mode':    kwargs.get('in_mode',    'int'),
@@ -671,6 +786,7 @@ if _HAS_TK:
             self._ui_est     = 0.008
 
             self._build_ui()
+            self._setup_keymouse_bindings()
             if self.src:
                 self._compile_source()
 
@@ -682,11 +798,11 @@ if _HAS_TK:
             row1.pack(fill="x")
 
             self.trace_var = tk.BooleanVar(value=self.params['trace'])
-            ttk.Checkbutton(row1, text="trace",
+            ttk.Checkbutton(row1, text="trace", takefocus=False,
                             variable=self.trace_var).pack(side="left", padx=4)
 
             self.lenient_var = tk.BooleanVar(value=self.params['lenient'])
-            ttk.Checkbutton(row1, text="lenient",
+            ttk.Checkbutton(row1, text="lenient", takefocus=False,
                             variable=self.lenient_var).pack(side="left", padx=4)
 
             ttk.Label(row1, text="max-steps:").pack(side="left", padx=(12, 2))
@@ -721,17 +837,21 @@ if _HAS_TK:
             ttk.Label(top, text="Program file:").pack(side="left")
             self.file_var = tk.StringVar(value="<not loaded>")
             ttk.Label(top, textvariable=self.file_var).pack(side="left", padx=6)
-            ttk.Button(top, text="Open...",
+            ttk.Button(top, text="Open...", takefocus=False,
                        command=self.open_file).pack(side="left")
-            ttk.Button(top, text="From clipboard",
+            ttk.Button(top, text="From clipboard", takefocus=False,
                        command=self.load_clipboard).pack(side="left", padx=4)
 
             ctl = ttk.Frame(self.root); ctl.pack(fill="x", padx=6, pady=4)
-            ttk.Button(ctl, text="\u25b6 Run",    command=self.run).pack(side="left")
-            ttk.Button(ctl, text="\u26a1 Turbo",  command=self.turbo).pack(side="left", padx=4)
-            ttk.Button(ctl, text="\u23f8 Pause",  command=self.pause).pack(side="left")
-            ttk.Button(ctl, text="\u23ed Step",   command=self.step).pack(side="left", padx=4)
-            ttk.Button(ctl, text="\u21ba Reset",
+            ttk.Button(ctl, text="\u25b6 Run", takefocus=False,
+                       command=self.run).pack(side="left")
+            ttk.Button(ctl, text="\u26a1 Turbo", takefocus=False,
+                       command=self.turbo).pack(side="left", padx=4)
+            ttk.Button(ctl, text="\u23f8 Pause", takefocus=False,
+                       command=self.pause).pack(side="left")
+            ttk.Button(ctl, text="\u23ed Step", takefocus=False,
+                       command=self.step).pack(side="left", padx=4)
+            ttk.Button(ctl, text="\u21ba Reset", takefocus=False,
                        command=self.reset).pack(side="left")
 
             ttk.Label(ctl, text="Steps:").pack(side="left", padx=(20, 2))
@@ -770,6 +890,9 @@ if _HAS_TK:
                 value="Screen %d x %d  (zoom %dx)"
                       % (self._screen_w, self._screen_h, self._zoom))
             ttk.Label(left, textvariable=self.screen_info_var).pack()
+            self.km_info_var = tk.StringVar(value="km: -")
+            ttk.Label(left, textvariable=self.km_info_var,
+                      foreground="gray").pack()
 
             right = ttk.Frame(mid)
             right.pack(side="left", fill="both", padx=(8, 0))
@@ -830,15 +953,100 @@ if _HAS_TK:
 
             self._build_param_frame(self.root)
 
+        # ---- keymouse bindings (peripheral 1) ----------------------------
+        def _setup_keymouse_bindings(self):
+            lbl = self.screen_label
+            lbl.bind("<Motion>",         self._on_screen_motion)
+            lbl.bind("<ButtonPress-1>",   lambda e: self._on_mouse_press(e, 0))
+            lbl.bind("<ButtonRelease-1>", self._on_mouse_release)
+            lbl.bind("<ButtonPress-3>",   lambda e: self._on_mouse_press(e, 1))
+            lbl.bind("<ButtonRelease-3>", self._on_mouse_release)
+            self.root.bind("<KeyPress>",   self._on_key_press)
+            self.root.bind("<KeyRelease>", self._on_key_release)
+
+        def _on_screen_motion(self, event):
+            x = event.x // max(1, self._zoom)
+            y = event.y // max(1, self._zoom)
+            if 0 <= x < self._screen_w and 0 <= y < self._screen_h:
+                self._km_pixel = y * self._screen_w + x
+            self._refresh_km_info()
+
+        def _on_mouse_press(self, event, button=0):
+            self._km_mouse_pressed = True
+            self._km_mouse_button  = button
+            try:
+                self.screen_label.focus_set()
+            except Exception:
+                pass
+            self._on_screen_motion(event)
+
+        def _on_mouse_release(self, event):
+            self._km_mouse_pressed = False
+            self._refresh_km_info()
+
+        def _text_has_focus(self):
+            try:
+                fw = self.root.focus_get()
+            except Exception:
+                return False
+            return isinstance(fw, (tk.Text, tk.Entry, ttk.Entry, ttk.Combobox))
+
+        def _on_key_press(self, event):
+            if self._text_has_focus():
+                return
+            self._km_key_event = 1
+            self._km_key_down  = 1
+            ch = event.char
+            if ch and len(ch) == 1:
+                self._km_key_ascii = ord(ch) & 0xFF
+            else:
+                ks = event.keysym
+                if ks and len(ks) == 1:
+                    self._km_key_ascii = ord(ks) & 0xFF
+            self._refresh_km_info()
+
+        def _on_key_release(self, event):
+            if self._text_has_focus():
+                return
+            self._km_key_event = 1
+            self._km_key_down  = 0
+            # keep the ASCII from the matching press
+            self._refresh_km_info()
+
+        def _get_keymouse(self):
+            pix = self._km_pixel & KM_PIXEL_MASK
+            mp  = 1 if self._km_mouse_pressed else 0
+            mb  = self._km_mouse_button & 1
+            ke  = self._km_key_event & 1
+            kd  = self._km_key_down  & 1
+            asc = self._km_key_ascii & KM_KEY_ASCII
+            return (
+                (pix << 12) | (mp << 11) | (mb << 10) |
+                (ke << 9) | (kd << 8) | asc
+            ) & 0xFFFFFFFF
+
+        def _refresh_km_info(self):
+            try:
+                self.km_info_var.set(
+                    "km: pix=%d mp=%d btn=%s ke=%d kd=%d asc=%d"
+                    % (self._km_pixel & KM_PIXEL_MASK,
+                       1 if self._km_mouse_pressed else 0,
+                       "R" if self._km_mouse_button else "L",
+                       self._km_key_event,
+                       self._km_key_down,
+                       self._km_key_ascii & KM_KEY_ASCII))
+            except Exception:
+                pass
+
         # ---- Enter in the input box (instant mode) ----------------------
         def _on_input_return(self, event):
             if self.input_feed_var.get() != "instant":
-                return None                     # once mode: insert newline
+                return None
             if self._stdin_buf is None:
                 return "break"
             text = self._get_input_text()
             if not text and not self._waiting_input:
-                return "break"                  # ignore stray Enter
+                return "break"
             self._stdin_buf.provide(text + "\n")
             self._set_input_text("")
             if self._waiting_input:
@@ -873,6 +1081,9 @@ if _HAS_TK:
                 self._compile_source()
             except Exception as e:
                 messagebox.showerror("error", str(e))
+            finally:
+                try: self.screen_label.focus_set()
+                except Exception: pass
 
         def load_clipboard(self):
             try:
@@ -882,6 +1093,8 @@ if _HAS_TK:
                 return
             self.file_var.set("<clipboard>")
             self._compile_source()
+            try: self.screen_label.focus_set()
+            except Exception: pass
 
         def _compile_source(self):
             try:
@@ -934,6 +1147,15 @@ if _HAS_TK:
             self.last_pixels = bytes(self._screen_w * self._screen_h)
             self._ui_est = 0.008
 
+            # reset keymouse state
+            self._km_pixel         = 0
+            self._km_mouse_pressed = False
+            self._km_mouse_button  = 0
+            self._km_key_event     = 0
+            self._km_key_down      = 0
+            self._km_key_ascii     = 0
+            self._refresh_km_info()
+
             self._stdin_buf  = _LiveStdin(
                 self._get_input_text,
                 set_text=self._set_input_text,
@@ -954,6 +1176,7 @@ if _HAS_TK:
                 screen    = False,
                 screen_w  = screen_w,
                 screen_h  = screen_h,
+                keymouse_getter = self._get_keymouse,
             )
             self._update_ui()
 
@@ -970,7 +1193,6 @@ if _HAS_TK:
             if self.interp is None:
                 return False
             if self._waiting_input:
-                # let the user retry after possibly typing something
                 self._waiting_input = False
                 self._waiting_var.set("")
             try:
@@ -998,6 +1220,8 @@ if _HAS_TK:
             self.running = True
             self._waiting_input = False
             self._waiting_var.set("")
+            try: self.screen_label.focus_set()
+            except Exception: pass
             self._run_loop()
 
         def _run_loop(self):
@@ -1008,7 +1232,6 @@ if _HAS_TK:
             delay = max(1, int(1000 / max(1, self.speed_var.get())))
             self.root.after(delay, self._run_loop)
 
-        # ---- turbo: time-based batching, UI refresh throttled to 60 Hz ----
         def turbo(self):
             if self.interp is None:
                 return
@@ -1016,6 +1239,8 @@ if _HAS_TK:
             self.running = True
             self._waiting_input = False
             self._waiting_var.set("")
+            try: self.screen_label.focus_set()
+            except Exception: pass
             self._turbo_loop()
 
         def _turbo_loop(self):
@@ -1054,8 +1279,9 @@ if _HAS_TK:
 
         def pause(self):
             self.running = False
+            try: self.screen_label.focus_set()
+            except Exception: pass
 
-        # ---- UI refresh -------------------------------------------------
         def _update_ui(self):
             if self.interp is None:
                 return
@@ -1117,7 +1343,7 @@ def build_argparser():
     p.add_argument("--max-steps", type=int, default=50_000_000)
 
     p.add_argument("--screen", action="store_true",
-                   help="open a pygame window (CLI mode)")
+                   help="open a pygame window (CLI mode); enables keymouse")
     p.add_argument("--turbo", action="store_true",
                    help="fast mode: skip pygame frame throttle")
     p.add_argument("--lenient", action="store_true",
