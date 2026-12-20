@@ -7,8 +7,11 @@ Modes:
     python esolang.py prog.txt               pure CLI
     python esolang.py --screen prog.txt      CLI + pygame window
     python esolang.py --turbo prog.txt       CLI in fast mode (no frame throttle)
+    python esolang.py --lenient prog.txt     CLI, bare numbers accepted as vl
     python esolang.py --gui [prog.txt]       tkinter single-step debugger
     python esolang.py < prog.txt             read program from stdin
+
+Default logical screen: 80 x 45 (RRRGGGBB 8-bit colour).
 """
 
 import sys
@@ -159,7 +162,7 @@ def cond(a, b, c):
 
 
 # ----------------------------------------------------------------------
-# node_str (kept before Interp so ev() can use it in error messages)
+# node_str
 # ----------------------------------------------------------------------
 def _node_str(nd):
     if isinstance(nd, NumLit):
@@ -180,13 +183,19 @@ def _node_str(nd):
 # ----------------------------------------------------------------------
 # Interpreter
 # ----------------------------------------------------------------------
+DEFAULT_SCREEN_W = 80
+DEFAULT_SCREEN_H = 45
+
+
 class Interp:
     def __init__(self, prog,
                  out_mode="char", in_mode="char",
                  trace=False, max_steps=50_000_000,
                  screen=False, fps=60,
-                 screen_w=320, screen_h=180, scale=4,
-                 turbo=False,
+                 screen_w=DEFAULT_SCREEN_W,
+                 screen_h=DEFAULT_SCREEN_H,
+                 scale=16,
+                 turbo=False, lenient=False,
                  stdin=None, stdout=None):
         self.prog       = prog
         self.vars       = {}
@@ -201,6 +210,7 @@ class Interp:
         self.trace      = trace
         self.max_steps  = max_steps
         self.turbo      = turbo
+        self.lenient    = lenient
         self.inp        = stdin  or sys.stdin
         self.out        = stdout or sys.stdout
 
@@ -263,19 +273,12 @@ class Interp:
             return nd.b
         raise RuntimeError("node %s has no right subtree" % _node_str(nd))
 
-    # ---- type check helpers ----
     def _is_num(self, nd):
         return isinstance(nd, NumLit)
 
     def _is_vl(self, nd):
-        """vl node type (strict, per the spec):
-        - {x,}   x is a literal number
-        - {1,n}  n is a literal number
-        - [a,b]  Bracket (children validated later in ev)
-        A bare NumLit is NOT a vl.
-        """
         if isinstance(nd, NumLit):
-            return False
+            return self.lenient
         if isinstance(nd, Brace):
             if nd.b is None:
                 return isinstance(nd.a, NumLit)
@@ -297,7 +300,6 @@ class Interp:
                 "%s: need vl ({x,}/{1,n}/[a,b]), got %s"
                 % (ctx, _node_str(nd)))
 
-    # ---- variable / peripheral access ----
     def lval(self, nd):
         if isinstance(nd, NumLit):
             return nd.v
@@ -359,13 +361,11 @@ class Interp:
             color = (r3 * 255 // 7, g3 * 255 // 7, b2 * 255 // 3)
             self._logical.set_at((x, y), color)
 
-    # ---- evaluation ----
     def ev(self, nd):
         if isinstance(nd, NumLit):
             return nd.v
 
         if isinstance(nd, Brace):
-            # {x,} : vl, return literal x
             if nd.b is None:
                 if not isinstance(nd.a, NumLit):
                     raise ParseError(
@@ -373,7 +373,6 @@ class Interp:
                         % _node_str(nd.a))
                 return nd.a.v
 
-            # {0, a} : co, assignment -- strict validation
             if isinstance(nd.a, NumLit) and nd.a.v == 0:
                 if not isinstance(nd.b, Brace) or nd.b.b is None:
                     raise ParseError(
@@ -394,7 +393,6 @@ class Interp:
                 self.setvar(tgt, val)
                 return None
 
-            # {1, a} : vl, read variable
             if isinstance(nd.a, NumLit) and nd.a.v == 1:
                 if not isinstance(nd.b, NumLit):
                     raise ParseError(
@@ -402,7 +400,6 @@ class Interp:
                         % _node_str(nd.b))
                 return self.getvar(nd.b.v)
 
-            # {a, b} : co, define variable -- strict validation
             self._req_vl(
                 nd.a,
                 "{%s,%s} a of variable definition"
@@ -416,7 +413,6 @@ class Interp:
             return None
 
         if isinstance(nd, Bracket):
-            # [a, b] : vl, al(a, lst(b), rst(b)) -- strict validation
             self._req_num(nd.a, "[%s,...] op code" % _node_str(nd.a))
             if not isinstance(nd.b, Brace) or nd.b.b is None:
                 raise ParseError(
@@ -436,10 +432,8 @@ class Interp:
                       0 if r is None else r) & MASK64
 
         if isinstance(nd, Paren):
-            # (, a) : co, label definition (no-op at runtime)
             if nd.a is None:
                 return None
-            # (a, b) : co, conditional jump -- strict validation
             self._req_num(nd.a, "(%s,...) cond code" % _node_str(nd.a))
             if not isinstance(nd.b, Brace) or nd.b.b is None:
                 raise ParseError(
@@ -531,7 +525,6 @@ class Interp:
 # GUI helpers
 # ----------------------------------------------------------------------
 class _LiveStdin:
-    """Read stdin from the GUI input box on first use, then consume from buffer."""
     def __init__(self, get_text):
         self._get_text = get_text
         self._buf = None
@@ -563,7 +556,7 @@ class _LiveStdin:
 
 
 # ----------------------------------------------------------------------
-# GUI: single-step debugger with editable parameters
+# GUI: single-step debugger
 # ----------------------------------------------------------------------
 if _HAS_TK:
     class DebuggerApp:
@@ -580,11 +573,12 @@ if _HAS_TK:
                 'in_mode':   kwargs.get('in_mode',   'int'),
                 'out_mode':  kwargs.get('out_mode',  'int'),
                 'trace':     kwargs.get('trace',     False),
+                'lenient':   kwargs.get('lenient',   False),
                 'max_steps': kwargs.get('max_steps', 50_000_000),
                 'fps':       kwargs.get('fps',       60),
-                'screen_w':  kwargs.get('screen_w',  320),
-                'screen_h':  kwargs.get('screen_h',  180),
-                'zoom':      kwargs.get('zoom',      3),
+                'screen_w':  kwargs.get('screen_w',  DEFAULT_SCREEN_W),
+                'screen_h':  kwargs.get('screen_h',  DEFAULT_SCREEN_H),
+                'zoom':      kwargs.get('zoom',      12),
             }
             self._screen_w = self.params['screen_w']
             self._screen_h = self.params['screen_h']
@@ -600,12 +594,12 @@ if _HAS_TK:
             ]
             self.last_pixels = b""
             self._stdout_buf = io.StringIO()
+            self._ui_est     = 0.008
 
             self._build_ui()
             if self.src:
                 self._compile_source()
 
-        # ---------------- parameter panel ----------------
         def _build_param_frame(self, parent):
             frame = ttk.LabelFrame(parent, text="Parameters (apply on Reset)")
             frame.pack(fill="x", padx=6, pady=4)
@@ -616,6 +610,10 @@ if _HAS_TK:
             self.trace_var = tk.BooleanVar(value=self.params['trace'])
             ttk.Checkbutton(row1, text="trace",
                             variable=self.trace_var).pack(side="left", padx=4)
+
+            self.lenient_var = tk.BooleanVar(value=self.params['lenient'])
+            ttk.Checkbutton(row1, text="lenient",
+                            variable=self.lenient_var).pack(side="left", padx=4)
 
             ttk.Label(row1, text="max-steps:").pack(side="left", padx=(12, 2))
             self.max_steps_var = tk.StringVar(value=str(self.params['max_steps']))
@@ -644,9 +642,7 @@ if _HAS_TK:
             ttk.Label(row2, text="(window = W x zoom, H x zoom)",
                       foreground="gray").pack(side="left", padx=(12, 0))
 
-        # ---------------- UI ----------------
         def _build_ui(self):
-            # File
             top = ttk.Frame(self.root); top.pack(fill="x", padx=6, pady=4)
             ttk.Label(top, text="Program file:").pack(side="left")
             self.file_var = tk.StringVar(value="<not loaded>")
@@ -656,7 +652,6 @@ if _HAS_TK:
             ttk.Button(top, text="From clipboard",
                        command=self.load_clipboard).pack(side="left", padx=4)
 
-            # Control bar
             ctl = ttk.Frame(self.root); ctl.pack(fill="x", padx=6, pady=4)
             ttk.Button(ctl, text="\u25b6 Run",    command=self.run).pack(side="left")
             ttk.Button(ctl, text="\u26a1 Turbo",  command=self.turbo).pack(side="left", padx=4)
@@ -682,7 +677,6 @@ if _HAS_TK:
             ttk.Label(ctl, textvariable=self.pc_var,
                       width=14).pack(side="left")
 
-            # Screen + variables
             mid = ttk.Frame(self.root)
             mid.pack(fill="both", expand=True, padx=6, pady=4)
             left = ttk.Frame(mid)
@@ -719,7 +713,6 @@ if _HAS_TK:
             self.cur_text.pack(fill="x")
             self.cur_text.config(state="disabled")
 
-            # Output + input + modes
             bot = ttk.Frame(self.root)
             bot.pack(fill="x", padx=6, pady=4)
             ttk.Label(bot, text="Output (peripheral 0):").pack(anchor="w")
@@ -748,13 +741,11 @@ if _HAS_TK:
                          values=("char", "int"), width=6,
                          state="readonly").pack(side="left")
             ttk.Label(mode_frame,
-                      text="(--in/--out apply on Reset)",
+                      text="(--in/--out/--lenient apply on Reset)",
                       foreground="gray").pack(side="left", padx=(12, 0))
 
-            # Parameter panel
             self._build_param_frame(self.root)
 
-        # ---------------- file ops ----------------
         def open_file(self):
             path = filedialog.askopenfilename(
                 filetypes=[("esolang source", "*.txt"), ("all files", "*.*")])
@@ -789,7 +780,6 @@ if _HAS_TK:
                 return
             self.reset()
 
-        # ---------------- reset (apply all params) ----------------
         def _parse_int(self, var, default):
             try:
                 return int(var.get())
@@ -804,9 +794,9 @@ if _HAS_TK:
 
             max_steps = self._parse_int(self.max_steps_var, 50_000_000)
             fps       = self._parse_int(self.fps_var,       60)
-            screen_w  = max(1, self._parse_int(self.screen_w_var, 320))
-            screen_h  = max(1, self._parse_int(self.screen_h_var, 180))
-            zoom      = max(1, self._parse_int(self.zoom_var,     3))
+            screen_w  = max(1, self._parse_int(self.screen_w_var, DEFAULT_SCREEN_W))
+            screen_h  = max(1, self._parse_int(self.screen_h_var, DEFAULT_SCREEN_H))
+            zoom      = max(1, self._parse_int(self.zoom_var,     12))
 
             if (screen_w != self._screen_w or
                 screen_h != self._screen_h or
@@ -825,6 +815,7 @@ if _HAS_TK:
                            to=(0, 0, self._screen_w * self._zoom,
                                self._screen_h * self._zoom))
             self.last_pixels = bytes(self._screen_w * self._screen_h)
+            self._ui_est = 0.008
 
             self._stdin_buf  = _LiveStdin(self._get_input_text)
             self._stdout_buf = io.StringIO()
@@ -834,6 +825,7 @@ if _HAS_TK:
                 out_mode  = self.out_mode_var.get(),
                 in_mode   = self.in_mode_var.get(),
                 trace     = self.trace_var.get(),
+                lenient   = self.lenient_var.get(),
                 max_steps = max_steps,
                 fps       = fps,
                 stdin     = self._stdin_buf,
@@ -847,11 +839,16 @@ if _HAS_TK:
         def _get_input_text(self):
             return self.input_text.get("1.0", "end-1c")
 
-        # ---------------- execution ----------------
         def step(self):
             if self.interp is None:
                 return False
-            ok = self.interp.run_one()
+            try:
+                ok = self.interp.run_one()
+            except (ParseError, RuntimeError) as e:
+                self.running = False
+                self._update_ui()
+                messagebox.showerror("runtime error", str(e))
+                return False
             if ok:
                 self.step_count += 1
             else:
@@ -874,7 +871,7 @@ if _HAS_TK:
             delay = max(1, int(1000 / max(1, self.speed_var.get())))
             self.root.after(delay, self._run_loop)
 
-        # ---- turbo: many steps per UI tick, throttled only by UI refresh ----
+        # ---- turbo: time-based batching, UI refresh throttled to 60 Hz ----
         def turbo(self):
             if self.interp is None:
                 return
@@ -884,23 +881,38 @@ if _HAS_TK:
         def _turbo_loop(self):
             if not self.running:
                 return
-            BATCH = 5000
-            for _ in range(BATCH):
+            t_start = time.perf_counter()
+            target  = 1.0 / 60.0
+            ui_est  = self._ui_est
+            exec_budget = max(0.001, target - ui_est)
+
+            while time.perf_counter() - t_start < exec_budget:
                 if not self.running:
                     return
-                ok = self.interp.run_one()
+                try:
+                    ok = self.interp.run_one()
+                except (ParseError, RuntimeError) as e:
+                    self.running = False
+                    self._update_ui()
+                    messagebox.showerror("runtime error", str(e))
+                    return
                 if not ok:
                     self.running = False
                     break
                 self.step_count += 1
+
+            ui_t0 = time.perf_counter()
             self._update_ui()
-            # schedule next batch immediately (0 ms -> fastest UI refresh)
-            self.root.after(0, self._turbo_loop)
+            self._ui_est = time.perf_counter() - ui_t0
+
+            if self.running:
+                elapsed = time.perf_counter() - t_start
+                delay = max(0, int((target - elapsed) * 1000))
+                self.root.after(delay, self._turbo_loop)
 
         def pause(self):
             self.running = False
 
-        # ---------------- UI refresh ----------------
         def _update_ui(self):
             if self.interp is None:
                 return
@@ -930,19 +942,18 @@ if _HAS_TK:
 
         def _render_screen(self):
             pixels = self.interp._pixels
+            last = self.last_pixels
+            if pixels == last:
+                return
             w = self._screen_w
             z = self._zoom
-            last = self.last_pixels
-            changed = False
             for i in range(len(pixels)):
                 if pixels[i] != last[i]:
                     x = (i % w) * z
                     y = (i // w) * z
                     self.photo.put(self.rgb_table[pixels[i]],
                                    to=(x, y, x + z, y + z))
-                    changed = True
-            if changed:
-                self.last_pixels = bytes(pixels)
+            self.last_pixels = bytes(pixels)
 
 
 # ----------------------------------------------------------------------
@@ -966,10 +977,12 @@ def build_argparser():
                    help="open a pygame window (CLI mode)")
     p.add_argument("--turbo", action="store_true",
                    help="fast mode: skip pygame frame throttle")
+    p.add_argument("--lenient", action="store_true",
+                   help="accept bare numbers as vl (relaxed spec)")
     p.add_argument("--fps", type=int, default=60)
     p.add_argument("--scale", type=int, default=None,
-                   help="CLI: window = 320x180*scale (default 4);  "
-                        "GUI: initial zoom (default 3)")
+                   help="CLI: window = 80x45*scale (default 16);  "
+                        "GUI: initial zoom (default 12)")
 
     p.add_argument("--gui", action="store_true",
                    help="open the tkinter single-step debugger")
@@ -994,7 +1007,7 @@ def main_cli(args):
     if not src:
         sys.stderr.write("error: empty program\n")
         return 1
-    scale = args.scale if args.scale is not None else 4
+    scale = args.scale if args.scale is not None else 16
     try:
         prog = Parser(src).parse()
         Interp(prog,
@@ -1005,7 +1018,8 @@ def main_cli(args):
                screen=args.screen,
                fps=args.fps,
                scale=scale,
-               turbo=args.turbo).run()
+               turbo=args.turbo,
+               lenient=args.lenient).run()
     except (ParseError, RuntimeError) as e:
         sys.stderr.write("error: %s\n" % e)
         return 1
@@ -1029,12 +1043,13 @@ def main_gui(args):
     root = tk.Tk()
     root.geometry("1500x1000")
     root.minsize(1200, 800)
-    zoom = args.scale if args.scale is not None else 3
+    zoom = args.scale if args.scale is not None else 12
     app = DebuggerApp(
         root, src=src,
         in_mode=args.in_mode,
         out_mode=args.out,
         trace=args.trace,
+        lenient=args.lenient,
         max_steps=args.max_steps,
         fps=args.fps,
         zoom=zoom,
