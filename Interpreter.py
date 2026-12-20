@@ -12,6 +12,7 @@ Modes:
     python esolang.py < prog.txt             read program from stdin
 
 Default logical screen: 80 x 45 (RRRGGGBB 8-bit colour).
+GUI stdin defaults to --input-feed instant.
 """
 
 import sys
@@ -130,6 +131,21 @@ class Parser:
         if self.peek() != ch:
             raise ParseError("expected %r at %d" % (ch, self.i))
         self.i += 1
+
+
+def _filter_source(raw):
+    """Keep only language chars. Raise ParseError on non-binary digits 2-9."""
+    out = []
+    for i, ch in enumerate(raw):
+        if ch in "{}[]()1,0":
+            out.append(ch)
+        elif ch in "23456789":
+            line = raw.count("\n", 0, i) + 1
+            col  = i - raw.rfind("\n", 0, i)
+            raise ParseError(
+                "non-binary digit %r at line %d col %d "
+                "(this language only has 0 and 1)" % (ch, line, col))
+    return "".join(out)
 
 
 # ----------------------------------------------------------------------
@@ -525,16 +541,36 @@ class Interp:
 # GUI helpers
 # ----------------------------------------------------------------------
 class _LiveStdin:
-    def __init__(self, get_text):
-        self._get_text = get_text
-        self._buf = None
+    """Read stdin from the GUI input box.
 
-    def _fill(self):
+    feed == 'once'    : snapshot the box on first read, then consume buffer.
+    feed == 'instant' : every read pulls the current text from the box and
+                        removes what was consumed, so the user can keep
+                        typing while the program runs.
+    """
+    def __init__(self, get_text, set_text=None, feed="once"):
+        self._get_text = get_text
+        self._set_text = set_text
+        self._feed     = feed
+        self._buf      = None
+
+    def _fill_once(self):
         if self._buf is None:
             self._buf = self._get_text()
 
     def read(self, n=-1):
-        self._fill()
+        if self._feed == "instant":
+            text = self._get_text()
+            if n < 0:
+                r = text
+                if self._set_text:
+                    self._set_text("")
+                return r
+            r = text[:n]
+            if self._set_text:
+                self._set_text(text[n:])
+            return r
+        self._fill_once()
         if n < 0:
             r = self._buf
             self._buf = ""
@@ -544,7 +580,19 @@ class _LiveStdin:
         return r
 
     def readline(self):
-        self._fill()
+        if self._feed == "instant":
+            text = self._get_text()
+            idx = text.find("\n")
+            if idx < 0:
+                r = text
+                if self._set_text:
+                    self._set_text("")
+                return r
+            r = text[:idx+1]
+            if self._set_text:
+                self._set_text(text[idx+1:])
+            return r
+        self._fill_once()
         idx = self._buf.find("\n")
         if idx < 0:
             r = self._buf
@@ -570,15 +618,16 @@ if _HAS_TK:
             self.step_count = 0
 
             self.params = {
-                'in_mode':   kwargs.get('in_mode',   'int'),
-                'out_mode':  kwargs.get('out_mode',  'int'),
-                'trace':     kwargs.get('trace',     False),
-                'lenient':   kwargs.get('lenient',   False),
-                'max_steps': kwargs.get('max_steps', 50_000_000),
-                'fps':       kwargs.get('fps',       60),
-                'screen_w':  kwargs.get('screen_w',  DEFAULT_SCREEN_W),
-                'screen_h':  kwargs.get('screen_h',  DEFAULT_SCREEN_H),
-                'zoom':      kwargs.get('zoom',      12),
+                'in_mode':    kwargs.get('in_mode',    'int'),
+                'out_mode':   kwargs.get('out_mode',   'int'),
+                'input_feed': kwargs.get('input_feed', 'instant'),
+                'trace':      kwargs.get('trace',      False),
+                'lenient':    kwargs.get('lenient',    False),
+                'max_steps':  kwargs.get('max_steps',  50_000_000),
+                'fps':        kwargs.get('fps',        60),
+                'screen_w':   kwargs.get('screen_w',   DEFAULT_SCREEN_W),
+                'screen_h':   kwargs.get('screen_h',   DEFAULT_SCREEN_H),
+                'zoom':       kwargs.get('zoom',       12),
             }
             self._screen_w = self.params['screen_w']
             self._screen_h = self.params['screen_h']
@@ -740,8 +789,13 @@ if _HAS_TK:
             ttk.Combobox(mode_frame, textvariable=self.out_mode_var,
                          values=("char", "int"), width=6,
                          state="readonly").pack(side="left")
+            ttk.Label(mode_frame, text="feed").pack(side="left", padx=(12, 2))
+            self.input_feed_var = tk.StringVar(value=self.params['input_feed'])
+            ttk.Combobox(mode_frame, textvariable=self.input_feed_var,
+                         values=("once", "instant"), width=8,
+                         state="readonly").pack(side="left")
             ttk.Label(mode_frame,
-                      text="(--in/--out/--lenient apply on Reset)",
+                      text="(--in/--out/feed/lenient apply on Reset)",
                       foreground="gray").pack(side="left", padx=(12, 0))
 
             self._build_param_frame(self.root)
@@ -769,11 +823,11 @@ if _HAS_TK:
             self._compile_source()
 
         def _compile_source(self):
-            src = "".join(ch for ch in self.src if ch in "{}[]()1,0")
-            if not src:
-                messagebox.showerror("error", "empty program")
-                return
             try:
+                src = _filter_source(self.src)
+                if not src:
+                    messagebox.showerror("error", "empty program")
+                    return
                 self.prog = Parser(src).parse()
             except ParseError as e:
                 messagebox.showerror("parse error", str(e))
@@ -817,7 +871,11 @@ if _HAS_TK:
             self.last_pixels = bytes(self._screen_w * self._screen_h)
             self._ui_est = 0.008
 
-            self._stdin_buf  = _LiveStdin(self._get_input_text)
+            self._stdin_buf  = _LiveStdin(
+                self._get_input_text,
+                set_text=self._set_input_text,
+                feed=self.input_feed_var.get(),
+            )
             self._stdout_buf = io.StringIO()
 
             self.interp = Interp(
@@ -838,6 +896,11 @@ if _HAS_TK:
 
         def _get_input_text(self):
             return self.input_text.get("1.0", "end-1c")
+
+        def _set_input_text(self, s):
+            self.input_text.delete("1.0", "end")
+            if s:
+                self.input_text.insert("1.0", s)
 
         def step(self):
             if self.interp is None:
@@ -979,6 +1042,11 @@ def build_argparser():
                    help="fast mode: skip pygame frame throttle")
     p.add_argument("--lenient", action="store_true",
                    help="accept bare numbers as vl (relaxed spec)")
+    p.add_argument("--input-feed", dest="input_feed",
+                   choices=("once", "instant"), default="instant",
+                   help="GUI stdin feed mode: 'once' snapshots the input box "
+                        "on first read; 'instant' reads the box live on every "
+                        "read (GUI only)")
     p.add_argument("--fps", type=int, default=60)
     p.add_argument("--scale", type=int, default=None,
                    help="CLI: window = 80x45*scale (default 16);  "
@@ -999,16 +1067,16 @@ def _load_source(source):
 
 
 def main_cli(args):
-    src = _load_source(args.source)
-    if src is None:
+    raw = _load_source(args.source)
+    if raw is None:
         build_argparser().print_help()
         return 0
-    src = "".join(ch for ch in src if ch in "{}[]()1,0")
-    if not src:
-        sys.stderr.write("error: empty program\n")
-        return 1
     scale = args.scale if args.scale is not None else 16
     try:
+        src = _filter_source(raw)
+        if not src:
+            sys.stderr.write("error: empty program\n")
+            return 1
         prog = Parser(src).parse()
         Interp(prog,
                out_mode=args.out,
@@ -1048,6 +1116,7 @@ def main_gui(args):
         root, src=src,
         in_mode=args.in_mode,
         out_mode=args.out,
+        input_feed=args.input_feed,
         trace=args.trace,
         lenient=args.lenient,
         max_steps=args.max_steps,
