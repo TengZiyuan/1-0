@@ -34,11 +34,14 @@ GUI editor:
     Save is silent (no "overwrite?" / "where?" dialogs) - falls back to
     <cwd>/untitled.txt when no path is set.  Use Save As to pick a path.
     Open / Save / Save As (Ctrl+S) / From clipboard are supported.
+    On halt (PC runs past the last instruction) the editor cursor jumps to
+    file line count + 1, and the PC bar shows [halt @L<line+1>].
 
 Below the screen:
     - Binary converter (dec <-> bin)
     - 8-bit colour preview: 16x16 grid of all 256 RRRGGGBB colours,
-      sorted by HSV (H primary, V secondary, S tertiary).
+      sorted by HSV (H primary, V secondary, S tertiary)
+    - Large colour swatch next to the grid (shows the selected colour)
 """
 
 import os
@@ -92,13 +95,16 @@ def _rgb_from_v(v):
     return r, g, b
 
 
-def _build_hsv_order():
-    """Return a list of 256 RRRGGGBB color indices sorted by HSV.
+def _rgb255_from_v(v):
+    return (
+        ((v >> 5) & 0x7) * 255 // 7,
+        ((v >> 2) & 0x7) * 255 // 7,
+        (v & 0x3) * 255 // 3,
+    )
 
-    Sort key: (hue, value, saturation) - hue primary, then brightness,
-    then saturation within the same hue.  Hue == 0 (pure red / grey) is
-    the first entry; hue approaching 360 (magenta-red) is the last.
-    """
+
+def _build_hsv_order():
+    """Return a list of 256 RRRGGGBB color indices sorted by HSV."""
     items = []
     for v in range(256):
         r, g, b = _rgb_from_v(v)
@@ -469,9 +475,8 @@ class Interp:
         if self._logical is not None:
             x = self.pix % self.screen_w
             y = self.pix // self.screen_w
-            r, g, b = _rgb_from_v(self.rgb & 0xFF)
-            color = (int(r * 255), int(g * 255), int(b * 255))
-            self._logical.set_at((x, y), color)
+            r, g, b = _rgb255_from_v(self.rgb & 0xFF)
+            self._logical.set_at((x, y), (r, g, b))
 
     @staticmethod
     def _ev_ascii(ev):
@@ -805,6 +810,9 @@ if _HAS_TK:
 
             self._last_palette_color = -1
             self._color_cell         = 8
+            self._picked_color       = None
+            self._halted             = False
+            self._halt_line          = None
 
             self.params = {
                 'in_mode':    kwargs.get('in_mode',    'int'),
@@ -816,22 +824,17 @@ if _HAS_TK:
                 'fps':        kwargs.get('fps',        60),
                 'screen_w':   kwargs.get('screen_w',   DEFAULT_SCREEN_W),
                 'screen_h':   kwargs.get('screen_h',   DEFAULT_SCREEN_H),
-                'zoom':       kwargs.get('zoom',       10),
+                'zoom':       kwargs.get('zoom',       6),
             }
             self._screen_w = self.params['screen_w']
             self._screen_h = self.params['screen_h']
             self._zoom     = self.params['zoom']
 
             self.rgb_table = [
-                "#%02x%02x%02x" % (
-                    ((v >> 5) & 0x7) * 255 // 7,
-                    ((v >> 2) & 0x7) * 255 // 7,
-                    (v & 0x3) * 255 // 3,
-                )
+                "#%02x%02x%02x" % _rgb255_from_v(v)
                 for v in range(256)
             ]
 
-            # HSV-sorted palette order (H primary, V secondary, S tertiary)
             self._hsv_order    = _build_hsv_order()
             self._hsv_index_of = {v: i for i, v in enumerate(self._hsv_order)}
 
@@ -1081,14 +1084,19 @@ if _HAS_TK:
             ttk.Label(frame, textvariable=self.pix_bin_var,
                       foreground="gray").pack(anchor="w", padx=4)
 
-            # 8-bit colour palette (HSV order)
+            # palette row: 16x16 grid  +  big colour swatch
+            palette_row = ttk.Frame(frame)
+            palette_row.pack(padx=4, pady=(4, 4), anchor="w")
+
             cell = self._color_cell
-            self.color_canvas = tk.Canvas(frame,
-                                          width=16 * cell, height=16 * cell,
-                                          highlightthickness=0, bg="#222")
-            self.color_canvas.pack(padx=4, pady=(4, 4))
+            self.color_canvas = tk.Canvas(palette_row,
+                                          width=16 * cell,
+                                          height=16 * cell,
+                                          highlightthickness=0,
+                                          bg="#222")
+            self.color_canvas.pack(side="left")
             for i, v in enumerate(self._hsv_order):
-                col = i % 16
+                col   = i % 16
                 row_i = i // 16
                 x = col * cell
                 y = row_i * cell
@@ -1097,27 +1105,50 @@ if _HAS_TK:
                     fill=self.rgb_table[v], outline="#333")
             self.color_canvas.bind("<Button-1>", self._on_color_click)
 
+            # big swatch column (to the right of the palette)
+            swatch_col = ttk.Frame(palette_row)
+            swatch_col.pack(side="left", padx=(10, 0), anchor="n")
+
+            self.big_swatch = tk.Canvas(swatch_col, width=64, height=64,
+                                        highlightthickness=1,
+                                        highlightbackground="#555",
+                                        bg="#000000")
+            self.big_swatch.pack()
+            self._big_swatch_id = self.big_swatch.create_rectangle(
+                0, 0, 64, 64, fill="#000000", outline="")
+
+            self.swatch_var = tk.StringVar(value="value: -")
+            ttk.Label(swatch_col, textvariable=self.swatch_var,
+                      foreground="#004080").pack(anchor="w", pady=(2, 0))
+            self.swatch_hex_var = tk.StringVar(value="")
+            ttk.Label(swatch_col, textvariable=self.swatch_hex_var,
+                      foreground="gray").pack(anchor="w")
+
         def _on_bin_changed(self, *args):
             s = self.bin_var.get().strip()
+            # clear the "picked" flag if the text was edited by hand
+            if self._picked_color is not None and s != str(self._picked_color):
+                self._picked_color = None
             if not s:
                 self.bin_result_var.set("")
-                return
-            parts = []
-            try:
-                n = int(s, 10)
-                if n >= 0:
-                    parts.append("dec=%d bin=%s" % (n, bin(n)[2:]))
-            except ValueError:
-                pass
-            if s and all(c in "01" for c in s):
+            else:
+                parts = []
                 try:
-                    n = int(s, 2)
-                    parts.append("bin=%s dec=%d" % (s, n))
+                    n = int(s, 10)
+                    if n >= 0:
+                        parts.append("dec=%d bin=%s" % (n, bin(n)[2:]))
                 except ValueError:
                     pass
-            if not parts:
-                parts.append("(invalid)")
-            self.bin_result_var.set("  |  ".join(parts))
+                if s and all(c in "01" for c in s):
+                    try:
+                        n = int(s, 2)
+                        parts.append("bin=%s dec=%d" % (s, n))
+                    except ValueError:
+                        pass
+                if not parts:
+                    parts.append("(invalid)")
+                self.bin_result_var.set("  |  ".join(parts))
+            self._sync_big_swatch()
 
         def _on_color_click(self, event):
             cell = self._color_cell
@@ -1127,6 +1158,7 @@ if _HAS_TK:
                 pos = row * 16 + col
                 if 0 <= pos < len(self._hsv_order):
                     v = self._hsv_order[pos]
+                    self._picked_color = v
                     self.bin_var.set(str(v))
 
         def _update_palette_highlight(self, color_idx):
@@ -1157,6 +1189,41 @@ if _HAS_TK:
             if color != self._last_palette_color:
                 self._last_palette_color = color
                 self._update_palette_highlight(color)
+
+        # ---- big swatch -------------------------------------------------
+        def _resolve_swatch_color(self):
+            if self._picked_color is not None:
+                return self._picked_color
+            s = self.bin_var.get().strip()
+            if s:
+                try:
+                    n = int(s, 10)
+                    if 0 <= n <= 255:
+                        return n
+                except ValueError:
+                    pass
+            return None
+
+        def _update_big_swatch(self, color):
+            if not hasattr(self, "big_swatch"):
+                return
+            if color is None:
+                self.big_swatch.itemconfigure(self._big_swatch_id,
+                                              fill="#000000")
+                self.swatch_var.set("value: -")
+                self.swatch_hex_var.set("")
+                return
+            v = color & 0xFF
+            self.big_swatch.itemconfigure(self._big_swatch_id,
+                                          fill=self.rgb_table[v])
+            r, g, b = _rgb255_from_v(v)
+            self.swatch_var.set(
+                "value: %d  %s" % (v, _fmt_bin(v, 8)))
+            self.swatch_hex_var.set(
+                "RGB #%02x%02x%02x" % (r, g, b))
+
+        def _sync_big_swatch(self):
+            self._update_big_swatch(self._resolve_swatch_color())
 
         # ---------------- UI layout --------------------------------------
         def _build_param_frame(self, parent):
@@ -1244,7 +1311,7 @@ if _HAS_TK:
             ttk.Label(ctl, text="PC:").pack(side="left", padx=(20, 2))
             self.pc_var = tk.StringVar(value="-")
             ttk.Label(ctl, textvariable=self.pc_var,
-                      width=24).pack(side="left")
+                      width=28).pack(side="left")
 
             # ---------- middle PanedWindow ----------
             main_pane = ttk.PanedWindow(self.root, orient="horizontal")
@@ -1612,12 +1679,14 @@ if _HAS_TK:
             self._waiting_var.set("")
             self._bp_skip_pc     = None
             self._bp_line_active = None
+            self._halted         = False
+            self._halt_line      = None
 
             max_steps = self._parse_int(self.max_steps_var, 50_000_000)
             fps       = self._parse_int(self.fps_var,       60)
             screen_w  = max(1, self._parse_int(self.screen_w_var, DEFAULT_SCREEN_W))
             screen_h  = max(1, self._parse_int(self.screen_h_var, DEFAULT_SCREEN_H))
-            zoom      = max(1, self._parse_int(self.zoom_var,     10))
+            zoom      = max(1, self._parse_int(self.zoom_var,     6))
 
             if (screen_w != self._screen_w or
                 screen_h != self._screen_h or
@@ -1700,6 +1769,21 @@ if _HAS_TK:
             self.running         = False
             return True
 
+        def _jump_to_end(self):
+            """Called on halt (PC past last instruction):
+            jump editor caret to file line count + 1."""
+            try:
+                total_lines = int(self.code_text.index("end-1c").split(".")[0])
+            except Exception:
+                total_lines = 1
+            self._halted    = True
+            self._halt_line = total_lines + 1
+            try:
+                self.code_text.mark_set("insert", f"{total_lines}.end")
+                self.code_text.see(f"{total_lines}.end")
+            except Exception:
+                pass
+
         def step(self):
             if not self._ensure_compiled():
                 return False
@@ -1708,6 +1792,8 @@ if _HAS_TK:
             if self._waiting_input:
                 self._waiting_input = False
                 self._waiting_var.set("")
+            self._halted = False
+            self._halt_line = None
             try:
                 ok = self.interp.run_one()
             except _NeedInput:
@@ -1723,6 +1809,7 @@ if _HAS_TK:
                 self.step_count += 1
             else:
                 self.running = False
+                self._jump_to_end()
             self._bp_line_active = None
             self._update_ui()
             return ok
@@ -1736,6 +1823,8 @@ if _HAS_TK:
             self.running = True
             self._waiting_input   = False
             self._bp_line_active  = None
+            self._halted          = False
+            self._halt_line       = None
             self._waiting_var.set("")
             try: self.screen_label.focus_set()
             except Exception: pass
@@ -1761,6 +1850,8 @@ if _HAS_TK:
             self.running = True
             self._waiting_input   = False
             self._bp_line_active  = None
+            self._halted          = False
+            self._halt_line       = None
             self._waiting_var.set("")
             try: self.screen_label.focus_set()
             except Exception: pass
@@ -1790,6 +1881,7 @@ if _HAS_TK:
                     return
                 if not ok:
                     self.running = False
+                    self._jump_to_end()
                     break
                 self.step_count += 1
 
@@ -1815,6 +1907,10 @@ if _HAS_TK:
             if self._bp_line_active is not None:
                 self.pc_var.set("%d / %d  [BP L%d]"
                                 % (pc, len(self.prog), self._bp_line_active))
+            elif self._halted:
+                self.pc_var.set("%d / %d  [halt @L%d]"
+                                % (pc, len(self.prog),
+                                   self._halt_line if self._halt_line else 0))
             else:
                 self.pc_var.set("%d / %d" % (pc, len(self.prog)))
 
@@ -1885,7 +1981,7 @@ def build_argparser():
     p.add_argument("--fps", type=int, default=60)
     p.add_argument("--scale", type=int, default=None,
                    help="CLI: window = 80x45*scale (default 16);  "
-                        "GUI: initial zoom (default 10)")
+                        "GUI: initial zoom (default 6)")
     p.add_argument("--gui", action="store_true",
                    help="open the tkinter single-step debugger")
     return p
@@ -1946,8 +2042,8 @@ def main_gui(args):
             sys.stderr.write("warning: cannot open %s: %s\n"
                              % (args.source, e))
     root = tk.Tk()
-    root.geometry("1800x1100")
-    root.minsize(1400, 900)
+    root.geometry("1500x1000")
+    root.minsize(1200, 800)
     zoom = args.scale if args.scale is not None else 6
     app = DebuggerApp(
         root, src=src,
